@@ -287,12 +287,17 @@ fn link_once(macs: &Macs, cmds: &Receiver<Command>, state: &Shared, notify: &imp
         }
         let monitors = config::monitors();
         let Some(primary) = monitors.iter().find(|m| m.primary).or(monitors.first()) else { return };
-        let monitor = monitors.iter().find(|m| m.device == d.monitor).unwrap_or(primary);
+        let monitor = match monitors.iter().find(|m| m.device == d.monitor) {
+            Some(m) => m,
+            None if d.monitor.is_empty() => primary,
+            None => return, // its monitor is unplugged: the Mac gets no ghost display
+        };
         let port = config::FIRST_VIDEO_PORT + id as u16;
         let token = *next_token;
         *next_token += 1;
         let make_spec = || viewer::Spec {
             id: token,
+            display: id,
             port,
             peer: peer_ip,
             monitor: monitor.rect,
@@ -350,9 +355,11 @@ fn link_once(macs: &Macs, cmds: &Receiver<Command>, state: &Shared, notify: &imp
         .filter(|(id, d)| d.enabled && (d.auto_on || remembered.contains(id)))
         .map(|(id, _)| id)
         .collect();
-    for id in startup {
+    for &id in &startup {
         turn_on(id, &cfg, &mut viewers, &mut pending_add, &mut next_token, &mut send);
     }
+    // Displays that couldn't open because their monitor is unplugged: they turn on when it's plugged back in.
+    let mut unplugged: HashSet<usize> = startup.into_iter().filter(|id| !viewers.contains_key(id)).collect();
     *remembered = viewers.keys().copied().collect();
     publish(&cfg, &viewers);
 
@@ -430,6 +437,21 @@ fn link_once(macs: &Macs, cmds: &Receiver<Command>, state: &Shared, notify: &imp
                 }
                 dirty = true;
             }
+
+            // A display whose PC monitor was unplugged turns off (and back on when the monitor returns).
+            let present: HashSet<String> = config::monitors().into_iter().map(|m| m.device).collect();
+            for (id, d) in cfg.displays.iter().enumerate().filter(|(_, d)| d.enabled && !d.monitor.is_empty()) {
+                if present.contains(&d.monitor) {
+                    if unplugged.remove(&id) {
+                        turn_on(id, &cfg, &mut viewers, &mut pending_add, &mut next_token, &mut send);
+                        dirty = true;
+                    }
+                } else if viewers.contains_key(&id) {
+                    turn_off(id, &mut viewers, &mut pending_add, &mut send);
+                    unplugged.insert(id);
+                    dirty = true;
+                }
+            }
         }
 
         if last_ping.elapsed() > Duration::from_secs(2) {
@@ -492,7 +514,7 @@ fn link_once(macs: &Macs, cmds: &Receiver<Command>, state: &Shared, notify: &imp
         }
 
         if dirty {
-            *remembered = viewers.keys().copied().collect();
+            *remembered = viewers.keys().chain(&unplugged).copied().collect();
             publish(&cfg, &viewers);
         }
     };

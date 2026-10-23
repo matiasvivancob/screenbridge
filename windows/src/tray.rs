@@ -22,6 +22,9 @@ const ID_AUTOSTART: usize = 3;
 const ID_QUIT: usize = 4;
 const ID_LINK: usize = 5;
 const ID_KVM: usize = 6;
+const ID_RESTART: usize = 7;
+const WM_RESTART: u32 = WM_APP + 3;
+static TRAY: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 const ID_DISPLAY_BASE: usize = 100;
 
 struct App {
@@ -42,10 +45,23 @@ pub fn run() {
             crate::config::dir().to_string_lossy().to_lowercase().hash(&mut h);
             HSTRING::from(format!("Local\\ScreenBridgeTray-{:016x}", h.finish()))
         };
-        let _guard = CreateMutexW(None, true, &name);
-        if GetLastError() == ERROR_ALREADY_EXISTS {
-            return;
-        }
+        // After a restart the old process may still be exiting: wait for it a few seconds.
+        let wait = std::env::args().any(|a| a == "--restart");
+        let mut tries = 0;
+        let _guard = loop {
+            let g = CreateMutexW(None, true, &name);
+            if GetLastError() != ERROR_ALREADY_EXISTS {
+                break g;
+            }
+            if let Ok(h) = g {
+                _ = CloseHandle(h);
+            }
+            tries += 1;
+            if !wait || tries > 50 {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        };
         let inst = GetModuleHandleW(None).unwrap();
         let wc = WNDCLASSW { lpfnWndProc: Some(wndproc), hInstance: inst.into(), lpszClassName: w!("ScreenBridgeTray"), ..Default::default() };
         RegisterClassW(&wc);
@@ -53,6 +69,7 @@ pub fn run() {
         // that tells us Explorer restarted and the icon must be added again.
         let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, w!("ScreenBridgeTray"), w!("ScreenBridge"), WS_POPUP, 0, 0, 0, 0, None, None, Some(inst.into()), None).unwrap();
         add_icon(hwnd);
+        TRAY.store(hwnd.0 as isize, std::sync::atomic::Ordering::Relaxed);
 
         let macs: Macs = Arc::new(Mutex::new(Vec::new()));
         let m = macs.clone();
@@ -171,6 +188,23 @@ fn shutdown() {
     }
 }
 
+/// From any thread (the Mac asked for it): restart on the tray thread.
+pub fn restart() {
+    let h = TRAY.load(std::sync::atomic::Ordering::Relaxed);
+    if h != 0 {
+        unsafe { _ = PostMessageW(Some(HWND(h as _)), WM_RESTART, WPARAM(0), LPARAM(0)) };
+    }
+}
+
+/// A fresh process takes over once this one is gone.
+fn relaunch() {
+    shutdown();
+    if let Ok(exe) = std::env::current_exe() {
+        let _ = std::process::Command::new(exe).arg("--restart").spawn();
+    }
+    unsafe { PostQuitMessage(0) };
+}
+
 fn autostart() -> bool {
     unsafe { RegGetValueW(HKEY_CURRENT_USER, RUN_KEY, w!("ScreenBridge"), RRF_RT_REG_SZ, None, None, None).is_ok() }
 }
@@ -225,6 +259,7 @@ unsafe fn show_menu(hwnd: HWND) {
         _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
         _ = AppendMenuW(m, MF_STRING, ID_SETTINGS, w!("Settings…"));
         _ = AppendMenuW(m, MF_STRING | if autostart() { MF_CHECKED } else { MF_UNCHECKED }, ID_AUTOSTART, w!("Start with Windows"));
+        _ = AppendMenuW(m, MF_STRING, ID_RESTART, w!("Restart ScreenBridge (PC and Mac)"));
         _ = AppendMenuW(m, MF_STRING, ID_QUIT, w!("Quit ScreenBridge"));
 
         let mut p = POINT::default();
@@ -239,6 +274,12 @@ unsafe fn show_menu(hwnd: HWND) {
             ID_AUTOSTART => set_autostart(!autostart()),
             ID_LINK => send(if connected { Command::Disconnect } else { Command::Connect }),
             ID_KVM => crate::kvm::set_enabled(!kvm_on),
+            ID_RESTART => {
+                if crate::kvm::restart_mac() {
+                    std::thread::sleep(std::time::Duration::from_millis(200)); // let the line go out
+                }
+                relaunch();
+            }
             ID_QUIT => {
                 shutdown();
                 PostQuitMessage(0);
@@ -263,6 +304,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     WM_RBUTTONUP | WM_LBUTTONUP => show_menu(hwnd),
                     _ => {}
                 }
+                LRESULT(0)
+            }
+            WM_RESTART => {
+                relaunch();
                 LRESULT(0)
             }
             WM_STATUS => {

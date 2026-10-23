@@ -34,6 +34,8 @@ pub struct Settings {
 
 pub struct Spec {
     pub id: usize,
+    /// The ScreenBridge display shown (0-based), kept on the window for the KVM's computer-switch hotkey.
+    pub display: usize,
     pub port: u16,
     /// Only datagrams from this address are accepted (the Mac). None accepts any source.
     pub peer: Option<IpAddr>,
@@ -59,6 +61,7 @@ impl Handle {
 /// window procedure synchronously, so fields that change use Cell/RefCell and are never borrowed across a Win32 call.
 struct State {
     fullscreen: Cell<bool>,
+    minimized: Cell<bool>,
     saved: Cell<(isize, RECT)>,
     s: RefCell<Settings>,
     cmd: mpsc::Sender<Vec<u8>>,
@@ -130,12 +133,14 @@ fn window_thread(spec: Spec, sock: UdpSocket, closed: mpsc::Sender<usize>, creat
         .unwrap();
         let state = Box::into_raw(Box::new(State {
             fullscreen: Cell::new(false),
+            minimized: Cell::new(false),
             saved: Cell::new((0, RECT::default())),
             s: RefCell::new(spec.settings.clone()),
             cmd: cmd_tx,
             size: size.clone(),
         }));
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, state as isize);
+        _ = SetPropW(hwnd, w!("ScreenBridgeDisplay"), Some(HANDLE((spec.display + 1) as _)));
         let mut r = RECT::default();
         _ = GetClientRect(hwnd, &mut r);
         size.store((r.right as u64) << 32 | r.bottom as u64, Ordering::Relaxed);
@@ -634,12 +639,40 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         let st = &*st;
         match msg {
+            // Minimized reports 0x0; keep the last real size so the swapchain isn't rebuilt at zero (black on restore).
+            // The Mac stops encoding this display while minimized (V0) and sends a fresh keyframe on restore (V1, K).
+            WM_SIZE if wp.0 == 1 => {
+                if !st.minimized.replace(true) {
+                    let _ = st.cmd.send(b"V0".to_vec());
+                }
+                LRESULT(0)
+            } // SIZE_MINIMIZED
             WM_SIZE => {
+                if st.minimized.replace(false) {
+                    let _ = st.cmd.send(b"V1".to_vec());
+                    let _ = st.cmd.send(b"K".to_vec());
+                }
                 let (w, h) = (lp.0 as u64 & 0xffff, (lp.0 as u64 >> 16) & 0xffff);
                 st.size.store(w << 32 | h, Ordering::Relaxed);
                 LRESULT(0)
             }
             WM_ERASEBKGND => LRESULT(1),
+            // From the KVM's computer-switch hotkey.
+            m if m == WM_APP + 10 => {
+                if wp.0 != 0 {
+                    _ = ShowWindow(hwnd, SW_RESTORE);
+                    if !st.fullscreen.get() {
+                        set_fullscreen(hwnd, st, true);
+                    }
+                    // Above whatever app is in front, once: topmost then back to normal leaves it on top of the normal band.
+                    let f = SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOACTIVATE;
+                    _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, f);
+                    _ = SetWindowPos(hwnd, Some(HWND_NOTOPMOST), 0, 0, 0, 0, f);
+                } else {
+                    _ = ShowWindow(hwnd, SW_MINIMIZE);
+                }
+                LRESULT(0)
+            }
             WM_KEYDOWN if wp.0 == VK_F11.0 as usize => {
                 let on = !st.fullscreen.get();
                 set_fullscreen(hwnd, st, on);

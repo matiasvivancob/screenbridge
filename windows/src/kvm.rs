@@ -2,7 +2,8 @@
 //! vhid-bridge daemon, which replays them as real HID. Port of KvmBridge.cs; the wire protocol is byte-identical.
 //!
 //! To the daemon (TCP, one line each): m dx dy | b n 0/1 | w v h | k usage 0/1 | C usage 0/1 (consumer page) |
-//! e f (crossed onto the Mac at fraction f of its linked edge) | l (back to the PC) | h (heartbeat) |
+//! e f [display x y] (crossed onto the Mac at fraction f of its linked edge; with the computer-switch hotkey, at
+//! fraction x, y of the Mac screen shown by that ScreenBridge display) | l (back to the PC) | h (heartbeat) |
 //! c <macEdge> <a> <b> <clip> (layout) | t <base64> (clipboard) | La id,x,y;... (new Mac display origins).
 //! From the daemon: l | x f (Mac pushed back at f) | g x,y,w,h,id;... (Mac screens) | t <base64> (Mac clipboard) |
 //! Li <displayId> <edge> <f> (where the iPad sits, learned from a Universal Control crossing).
@@ -24,6 +25,7 @@ use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, MonitorFromWindow};
 use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows::Win32::System::DataExchange::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -56,11 +58,14 @@ pub struct KvmCfg {
     pub offset: Option<i32>,
     /// What Ctrl, Alt and Win send: 0 Control, 1 Option, 2 Command.
     pub mods: [usize; 3],
+    /// Switches computers: brings the Mac screens' viewers up and the keyboard and mouse to the Mac, or back.
+    /// Like "Ctrl+Shift+Alt+Home"; empty = off.
+    pub hotkey: String,
 }
 
 impl Default for KvmCfg {
     fn default() -> Self {
-        KvmCfg { enabled: false, host: "192.168.1.104".into(), port: 47812, gain: 1.0, clip: true, side: "bottom".into(), offset: None, mods: [0, 2, 1] }
+        KvmCfg { enabled: false, host: "192.168.1.104".into(), port: 47812, gain: 1.0, clip: true, side: "bottom".into(), offset: None, mods: [0, 2, 1], hotkey: "Ctrl+Shift+Alt+Home".into() }
     }
 }
 
@@ -489,6 +494,13 @@ pub fn set_enabled(on: bool) {
     reload(c);
 }
 
+/// Asks the Mac app to restart too; false when the Mac isn't linked.
+pub fn restart_mac() -> bool {
+    let linked = CONNECTED.load(SeqCst);
+    enqueue("R".into());
+    linked
+}
+
 /// Before the process exits: give the input back and restore the cursor.
 pub fn shutdown() {
     if REMOTE.load(SeqCst) {
@@ -620,6 +632,12 @@ struct Hooks {
     held: HashSet<u32>,
     wheel_v: i32,
     wheel_h: i32,
+    /// Virtual keys physically down (left/right modifiers apart), whichever computer has them.
+    phys: HashSet<u32>,
+    /// The hotkey's key is down after switching: its repeats and release are swallowed.
+    hot: bool,
+    /// Where the PC cursor was when the hotkey switched to the Mac.
+    back_to: Option<POINT>,
 }
 
 thread_local! {
@@ -657,15 +675,19 @@ fn hold_local(h: &mut Hooks) {
 }
 
 /// Cursor pushed through the edge at pos.
-fn enter(h: &mut Hooks, l: &Link, pos: i32) {
+fn enter_at(h: &mut Hooks, l: &Link, pos: i32) {
+    let f = ((pos as f64 - l.mac_start) / l.mac_len).clamp(0.0, 1.0);
+    enter(h, format!("e {f:.4}"));
+}
+
+fn enter(h: &mut Hooks, e: String) {
     *ACC.lock().unwrap() = (0.0, 0.0);
     h.down.clear();
     h.buttons.clear();
     hold_local(h);
     LAST_RX.store(now_ms(), SeqCst);
     REMOTE.store(true, SeqCst);
-    let f = ((pos as f64 - l.mac_start) / l.mac_len).clamp(0.0, 1.0);
-    enqueue(format!("e {f:.4}"));
+    enqueue(e);
     park();
     hide_cursor(true);
     post_hook(WM_REHOOK, 0);
@@ -709,7 +731,7 @@ unsafe extern "system" fn mouse_proc(n: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                     && let Some(pos) = at_edge(&l, m.pt)
                     && !buttons_down()
                 {
-                    enter(h, &l, pos);
+                    enter_at(h, &l, pos);
                     return LRESULT(1);
                 }
                 return next();
@@ -791,6 +813,27 @@ unsafe extern "system" fn key_proc(n: i32, w: WPARAM, l: LPARAM) -> LRESULT {
         let Ok(r) = HOOKS.with(|h| {
             let Ok(mut h) = h.try_borrow_mut() else { return Err(()) };
             let h = &mut *h;
+            if is_down {
+                h.phys.insert(k.vkCode);
+            } else {
+                h.phys.remove(&k.vkCode);
+            }
+            if let Some((mods, vk)) = parse_hotkey(&cfg().hotkey)
+                && k.vkCode == vk
+                && enabled()
+            {
+                if !is_down || h.hot {
+                    let swallow = h.hot;
+                    h.hot &= is_down;
+                    if swallow {
+                        return Ok(true);
+                    }
+                } else if mods.iter().all(|m| m.iter().any(|vk| h.phys.contains(vk))) {
+                    h.hot = true;
+                    switch(h);
+                    return Ok(true);
+                }
+            }
             if !REMOTE.load(SeqCst) {
                 if is_down {
                     h.local.insert(id, k.vkCode);
@@ -846,6 +889,93 @@ unsafe extern "system" fn key_proc(n: i32, w: WPARAM, l: LPARAM) -> LRESULT {
         };
         if r { LRESULT(1) } else { next() }
     }
+}
+
+/// "Ctrl+Shift+Alt+Home" -> (each modifier's left/right virtual keys, the key's virtual key).
+fn parse_hotkey(s: &str) -> Option<(Vec<[u32; 2]>, u32)> {
+    let mut mods = Vec::new();
+    let mut key = None;
+    for p in s.split('+').map(|p| p.trim().to_ascii_lowercase()).filter(|p| !p.is_empty()) {
+        match p.as_str() {
+            "ctrl" | "control" => mods.push([0xA2, 0xA3]),
+            "shift" => mods.push([0xA0, 0xA1]),
+            "alt" => mods.push([0xA4, 0xA5]),
+            "win" => mods.push([0x5B, 0x5C]),
+            "home" => key = Some(0x24),
+            "end" => key = Some(0x23),
+            "insert" => key = Some(0x2D),
+            "delete" => key = Some(0x2E),
+            "pageup" => key = Some(0x21),
+            "pagedown" => key = Some(0x22),
+            "pause" => key = Some(0x13),
+            "scrolllock" => key = Some(0x91),
+            k if k.len() == 1 && k.as_bytes()[0].is_ascii_alphanumeric() => key = Some(k.as_bytes()[0].to_ascii_uppercase() as u32),
+            k if k.starts_with('f') => key = Some(0x6F + k[1..].parse::<u32>().ok().filter(|n| (1..=24).contains(n))?),
+            _ => return None,
+        }
+    }
+    Some((mods, key?))
+}
+
+const WM_VIEWER_SHOW: u32 = WM_APP + 10; // handled by viewer.rs: wParam 1 = up and fullscreen, 0 = minimized
+
+/// Our viewer windows and the ScreenBridge display each shows.
+fn viewers() -> Vec<(HWND, usize)> {
+    let mut v = Vec::new();
+    let mut after = None;
+    unsafe {
+        while let Ok(w) = FindWindowExW(None, after, w!("ScreenBridgeViewer"), None) {
+            let d = GetPropW(w, w!("ScreenBridgeDisplay")).0 as usize;
+            if d > 0 {
+                v.push((w, d - 1));
+            }
+            after = Some(w);
+        }
+    }
+    v
+}
+
+/// The hotkey: to the Mac with the viewers brought up, the cursor landing on the Mac screen under the PC cursor;
+/// or back to the PC with the viewers minimized and the cursor where it was.
+fn switch(h: &mut Hooks) {
+    let vs = viewers();
+    let show = |on: bool| {
+        for (w, _) in &vs {
+            unsafe { _ = PostMessageW(Some(*w), WM_VIEWER_SHOW, WPARAM(on as usize), LPARAM(0)) };
+        }
+    };
+    if REMOTE.load(SeqCst) {
+        leave(h, true);
+        show(false);
+        if let Some(p) = h.back_to.take() {
+            unsafe { _ = SetCursorPos(p.x, p.y) };
+        }
+        return;
+    }
+    if !CONNECTED.load(SeqCst) {
+        return;
+    }
+    let mut cur = POINT::default();
+    unsafe { _ = GetCursorPos(&mut cur) };
+    h.back_to = Some(cur);
+    show(true);
+    let here = unsafe { MonitorFromPoint(cur, MONITOR_DEFAULTTONEAREST) };
+    let target = vs.iter().find(|(w, _)| unsafe { MonitorFromWindow(*w, MONITOR_DEFAULTTONEAREST) } == here).or(vs.first());
+    let e = match target {
+        Some(&(w, d)) => {
+            let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+            let m = unsafe { MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST) };
+            let (x, y) = if m == here && unsafe { GetMonitorInfoW(m, &mut mi) }.as_bool() {
+                let r = mi.rcMonitor;
+                ((cur.x - r.left) as f64 / (r.right - r.left) as f64, (cur.y - r.top) as f64 / (r.bottom - r.top) as f64)
+            } else {
+                (0.5, 0.5)
+            };
+            format!("e 0.5 {d} {x:.4} {y:.4}")
+        }
+        None => "e 0.5".into(),
+    };
+    enter(h, e);
 }
 
 /// (Re)installs the hooks so ours sit in front of other programs' (Synergy, ...) in the chain; none while disabled.
@@ -928,7 +1058,9 @@ fn reader() {
 }
 
 fn on_line(line: &str) {
-    if line == "l" {
+    if line == "R" {
+        crate::tray::restart(); // the Mac's "Restart ScreenBridge (Mac and PC)"
+    } else if line == "l" {
         post_hook(WM_LEAVE, 0);
     } else if let Some(f) = line.strip_prefix("x ").and_then(|f| f.parse::<f64>().ok()).filter(|f| (0.0..=1.0).contains(f)) {
         post_hook(WM_RETURN, (f * 1e6) as usize);
@@ -1405,7 +1537,7 @@ mod tests {
 
     #[test]
     fn link_line_matches_kvmbridge_format() {
-        let mon = Monitor { device: String::new(), rect: RECT { left: 0, top: 0, right: 2560, bottom: 1440 }, primary: true };
+        let mon = Monitor { device: String::new(), name: String::new(), rect: RECT { left: 0, top: 0, right: 2560, bottom: 1440 }, primary: true };
         let c = KvmCfg { offset: Some(0), ..KvmCfg::default() };
         let l = build(&c, "0,0,1512,982,1", &[mon]);
         assert_eq!(l.line, "c top 0.0000 1.0000 1");

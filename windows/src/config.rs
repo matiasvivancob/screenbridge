@@ -37,7 +37,7 @@ pub struct DisplayCfg {
     /// Virtual display size on the Mac, in pixels.
     pub width: u32,
     pub height: u32,
-    /// Windows monitor device name (e.g. `\\.\DISPLAY1`) the viewer opens on.
+    /// The monitor the viewer opens on: its hardware path (`Monitor::device`). Older configs hold `\\.\DISPLAYn`.
     pub monitor: String,
     pub fullscreen: bool,
     /// Turn this display on whenever the link to the Mac comes up.
@@ -141,6 +141,18 @@ impl Config {
         // trim_start_matches: a UTF-8 BOM (older Notepad, some scripts) must not make us discard the user's settings.
         match std::fs::read_to_string(&path).ok().and_then(|s| serde_json::from_str::<Config>(s.trim_start_matches('\u{feff}')).ok()) {
             Some(mut c) => {
+                // Older configs name monitors `\\.\DISPLAYn`; switch them to the stable path while the names still match.
+                let monitors = monitors();
+                let mut migrated = false;
+                for d in c.displays.iter_mut().filter(|d| d.monitor.starts_with("\\\\.\\")) {
+                    if let Some(m) = monitors.iter().find(|m| m.name == d.monitor && m.device != m.name) {
+                        d.monitor = m.device.clone();
+                        migrated = true;
+                    }
+                }
+                if migrated {
+                    let _ = c.save();
+                }
                 if c.pc_id.is_empty() {
                     c.pc_id = random_id();
                     let _ = c.save();
@@ -184,7 +196,9 @@ pub fn unix_now() -> u64 {
 
 #[derive(Clone, Debug)]
 pub struct Monitor {
+    /// Stable hardware path; `\\.\DISPLAYn` names get renumbered by Windows after sleep or reconnects.
     pub device: String,
+    pub name: String,
     pub rect: RECT,
     pub primary: bool,
 }
@@ -209,7 +223,12 @@ pub fn monitors() -> Vec<Monitor> {
         if unsafe { GetMonitorInfoW(m, &mut mi as *mut _ as *mut MONITORINFO) }.as_bool() {
             let v = unsafe { &mut *(out.0 as *mut Vec<Monitor>) };
             let n = mi.szDevice.iter().position(|&c| c == 0).unwrap_or(mi.szDevice.len());
-            v.push(Monitor { device: String::from_utf16_lossy(&mi.szDevice[..n]), rect: mi.monitorInfo.rcMonitor, primary: mi.monitorInfo.dwFlags & 1 != 0 });
+            let name = String::from_utf16_lossy(&mi.szDevice[..n]);
+            let mut dd = DISPLAY_DEVICEW { cb: size_of::<DISPLAY_DEVICEW>() as u32, ..Default::default() };
+            let ok = unsafe { EnumDisplayDevicesW(windows::core::PCWSTR(mi.szDevice.as_ptr()), 0, &mut dd, windows::Win32::UI::WindowsAndMessaging::EDD_GET_DEVICE_INTERFACE_NAME) }.as_bool();
+            let id = String::from_utf16_lossy(&dd.DeviceID[..dd.DeviceID.iter().position(|&c| c == 0).unwrap_or(0)]);
+            let device = if ok && !id.is_empty() { id } else { name.clone() };
+            v.push(Monitor { device, name, rect: mi.monitorInfo.rcMonitor, primary: mi.monitorInfo.dwFlags & 1 != 0 });
         }
         true.into()
     }

@@ -46,7 +46,7 @@ fn main() {
             low_latency_rc: cfg.low_latency_rc,
             cursor_overlay: cfg.cursor_overlay,
         };
-        let spec = viewer::Spec { id: 0, port, peer: None, monitor: m.rect, fullscreen: !args.iter().any(|a| a == "--windowed"), title: format!("ScreenBridge :{port}"), settings, cursors: std::sync::Arc::new(cursor::CursorStore::default()) };
+        let spec = viewer::Spec { id: 0, display: 0, port, peer: None, monitor: m.rect, fullscreen: !args.iter().any(|a| a == "--windowed"), title: format!("ScreenBridge :{port}"), settings, cursors: std::sync::Arc::new(cursor::CursorStore::default()) };
         let (tx, rx) = std::sync::mpsc::channel();
         let _h = viewer::open(spec, tx).expect("UDP port in use");
         let _ = rx.recv();

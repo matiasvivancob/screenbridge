@@ -483,6 +483,11 @@ impl Settings {
                     }
                 });
                 ui.label("Pause/Break brings the keyboard and mouse back to the PC.");
+                ui.horizontal(|ui| {
+                    ui.label("Switch-computer hotkey");
+                    ui.text_edit_singleline(&mut self.kvm.hotkey);
+                });
+                ui.label("Brings the Mac screens up and the keyboard and mouse to the Mac; press it again to come back. Like Ctrl+Shift+Alt+Home; empty turns it off.");
             }
             _ => {
                 ui.checkbox(&mut self.kvm.clip, "Share the clipboard with the Mac");
