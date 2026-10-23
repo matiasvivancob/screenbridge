@@ -6,6 +6,7 @@ import ServiceManagement
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     let agent = Agent()
+    let kvm = KVM()
     var status = "Waiting for a PC"
 
     func applicationDidFinishLaunching(_ note: Notification) {
@@ -21,6 +22,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // Ask for Screen Recording up front so the first Extend from the PC just works.
         if !CGPreflightScreenCaptureAccess() { CGRequestScreenCaptureAccess() }
         agent.start()
+        kvm.start()
     }
 
     func setIcon(active: Bool) {
@@ -65,6 +67,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         if !CGPreflightScreenCaptureAccess() {
             menu.addItem(withTitle: "Grant Screen Recording Permission…", action: #selector(openPrivacy), keyEquivalent: "").target = self
+        }
+        let k = NSMenuItem(title: kvm.onPC ? "Keyboard & mouse: PC is controlling this Mac" : kvm.connected ? "Keyboard & mouse: PC linked" : "Keyboard & mouse: waiting for the PC", action: nil, keyEquivalent: "")
+        k.isEnabled = false
+        menu.addItem(k)
+        if !kvm.tapAlive() || !AXIsProcessTrusted() {
+            menu.addItem(withTitle: "Grant Input Monitoring & Accessibility…", action: #selector(openInputPrivacy), keyEquivalent: "").target = self
         }
         switch HID.shared.service.status {
         case .enabled:
@@ -125,6 +133,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             a.informativeText = "Move ScreenBridge to the Applications folder and try again."
             a.runModal()
         }
+    }
+
+    @objc func openInputPrivacy() {
+        let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+        if !AXIsProcessTrustedWithOptions(opts) { return }
+        CGRequestListenEventAccess()
+        NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent")!)
     }
 
     @objc func installHID() {

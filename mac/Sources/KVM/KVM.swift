@@ -1,0 +1,307 @@
+// Mouse/keyboard sharing with the PC (screenbridge.exe or KvmBridge.exe), replacing Synergy.
+// The PC owns crossing: it sends "e <f>" when its cursor enters the Mac and then streams input,
+// which goes to the root HID helper so Universal Control can carry it on to the iPad.
+//
+// TCP line protocol on port 47812, from the configured PC address only:
+//   PC -> Mac  m dx dy | b n 0|1 | w v h | k usage 0|1 | C usage 0|1 | r   input (only during a session)
+//              e <f>   session start, PC cursor crossed at fraction f of the linked Mac edge
+//              l       PC took input back      h   heartbeat (echoed); 1 s without data ends the session
+//              c <edge> <a> <b> <clip>   PC-facing Mac edge, linked range [a,b] of it, clipboard on/off
+//              La id,x,y;...             move Mac displays (main stays at its origin)
+//              t <base64>                clipboard: UTF-8 text, PNG, or a KVMFILES container
+//   Mac -> PC  x <f>   cursor pushed through the linked edge at f: return to the PC
+//              l       session ended       h   heartbeat echo
+//              g x,y,w,h,id;...          Mac displays (points), on connect and on change
+//              Li id edge f              where the iPad is (learned when Universal Control takes over)
+//              t <base64>                clipboard
+// Fractions are of the bounding box of all Mac displays.
+
+import AppKit
+import notify
+
+final class KVM {
+    static let port: UInt16 = 47812
+    static let pushNeeded = 3.0
+
+    struct Link { var edge = "top", a = 0.0, b = 0.53, clip = false }
+
+    var onChange: (() -> Void)?
+    private(set) var connected = false
+    var pcAddress: String {
+        get { UserDefaults.standard.string(forKey: "kvm.pcAddress") ?? "192.168.1.97" }
+        set { UserDefaults.standard.set(newValue, forKey: "kvm.pcAddress") }
+    }
+
+    // Shared with the socket thread.
+    private let lock = NSLock()
+    private var _onMac = false
+    private var lastRx = Date.distantPast
+    private var onMac: Bool {
+        get { lock.withLock { _onMac } }
+        set { lock.withLock { _onMac = newValue } }
+    }
+
+    // Main thread only.
+    private var link = Link()
+    private var push = 0.0
+    private var ucToken: Int32 = 0
+    private var ucRemote = false
+    private var tap: CFMachPort?
+    private let clipboard = Clipboard()
+
+    // Writes go through one queue so a big clipboard line never blocks the main thread.
+    private let wq = DispatchQueue(label: "kvm.write")
+    private var fd: Int32 = -1
+
+    var onPC: Bool { onMac }
+
+    func start() {
+        Thread.detachNewThread { [weak self] in self?.serve() }
+        Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak self] _ in self?.checkLease() }
+        NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.sendGeometry()
+        }
+        let key = "user.uid.\(getuid()).com.apple.universalcontrol.inputstate"
+        notify_register_dispatch(key, &ucToken, .main) { [weak self] _ in self?.ucChanged() }
+        clipboard.send = { [weak self] b64 in
+            guard let self, self.link.clip else { return }
+            self.write("t " + b64)
+        }
+        clipboard.start()
+        installTap()
+        Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
+            if self?.tap == nil { self?.installTap() }
+        }
+    }
+
+    // MARK: network (socket thread)
+
+    private func serve() {
+        var lfd: Int32 = -1
+        while lfd < 0 {
+            lfd = listenSocket()
+            if lfd < 0 { sleep(5) }  // the old vhid-bridge daemon may still hold the port
+        }
+        log("kvm: listening on \(KVM.port)")
+        while true {
+            var pa = sockaddr_in()
+            var pl = socklen_t(MemoryLayout<sockaddr_in>.size)
+            let c = withUnsafeMutablePointer(to: &pa) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { accept(lfd, $0, &pl) } }
+            if c < 0 { continue }
+            var allowed = in_addr()
+            if inet_pton(AF_INET, pcAddress, &allowed) != 1 || pa.sin_addr.s_addr != allowed.s_addr {
+                close(c)
+                continue
+            }
+            var one: Int32 = 1
+            setsockopt(c, IPPROTO_TCP, TCP_NODELAY, &one, socklen_t(MemoryLayout<Int32>.size))
+            setsockopt(c, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+            wq.sync { if fd >= 0 { close(fd) }; fd = c }
+            DispatchQueue.main.async { self.didConnect() }
+            read(c)
+            wq.sync { if fd == c { close(fd); fd = -1 } }
+            DispatchQueue.main.async { if self.fd < 0 { self.didDisconnect() } }
+        }
+    }
+
+    private func listenSocket() -> Int32 {
+        let s = socket(AF_INET, SOCK_STREAM, 0)
+        var one: Int32 = 1
+        setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, socklen_t(MemoryLayout<Int32>.size))
+        var a = sockaddr_in()
+        a.sin_family = sa_family_t(AF_INET)
+        a.sin_port = KVM.port.bigEndian
+        let r = withUnsafePointer(to: &a) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(s, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) } }
+        if r != 0 || listen(s, 2) != 0 {
+            close(s)
+            return -1
+        }
+        return s
+    }
+
+    private func read(_ c: Int32) {
+        var line = [UInt8]()
+        var buf = [UInt8](repeating: 0, count: 65536)
+        while true {
+            let n = recv(c, &buf, buf.count, 0)
+            if n <= 0 { return }
+            lock.withLock { lastRx = Date() }
+            line.append(contentsOf: buf[0..<n])
+            // Consecutive moves from one read become a single report.
+            var mx = 0, my = 0
+            func flush() {
+                if mx != 0 || my != 0 { HID.shared.send("m \(mx) \(my)") }
+                mx = 0; my = 0
+            }
+            var start = 0
+            while let nl = line[start...].firstIndex(of: 10) {
+                let cmd = String(decoding: line[start..<nl], as: UTF8.self)
+                start = nl + 1
+                guard let op = cmd.first else { continue }
+                switch op {
+                case "m", "b", "w", "k", "C", "r":
+                    guard onMac else { continue }
+                    if op == "m" {
+                        let p = cmd.split(separator: " ")
+                        if p.count == 3, let x = Int(p[1]), let y = Int(p[2]), abs(x) <= 10000, abs(y) <= 10000 { mx += x; my += y }
+                    } else {
+                        flush()
+                        HID.shared.send(cmd)  // the helper validates
+                    }
+                case "h":
+                    write("h")
+                default:
+                    flush()
+                    DispatchQueue.main.async { self.handle(cmd) }
+                }
+            }
+            flush()
+            line.removeFirst(start)
+            if line.count > 11_000_100 { return }  // clipboard lines are capped well below this
+        }
+    }
+
+    func write(_ s: String) {
+        wq.async {
+            guard self.fd >= 0 else { return }
+            let d = Array((s + "\n").utf8)
+            var off = 0
+            while off < d.count {
+                let n = d.withUnsafeBytes { Darwin.send(self.fd, $0.baseAddress! + off, $0.count - off, 0) }
+                if n <= 0 { return }
+                off += n
+            }
+        }
+    }
+
+    // MARK: session (main thread)
+
+    private func didConnect() {
+        connected = true
+        HID.shared.send("r")
+        log("kvm: PC connected")
+        sendGeometry()
+        sendIpad()
+        onChange?()
+    }
+
+    private func didDisconnect() {
+        connected = false
+        end("PC disconnected")
+        log("kvm: PC disconnected")
+        onChange?()
+    }
+
+    private func handle(_ cmd: String) {
+        let parts = cmd.split(separator: " ", maxSplits: 1).map(String.init)
+        let arg = parts.count > 1 ? parts[1] : ""
+        switch parts[0] {
+        case "e":
+            guard let f = Double(arg), (0...1).contains(f), !onMac else { return }
+            onMac = true
+            push = 0
+            HID.shared.send("r")
+            warp(to: Layout.edgePoint(link.edge, f))
+            log("kvm: session start at \(f)")
+            onChange?()
+        case "l":
+            end("PC took input back")
+        case "c":
+            let p = arg.split(separator: " ")
+            guard p.count == 4, ["top", "bottom", "left", "right"].contains(String(p[0])),
+                  let a = Double(p[1]), let b = Double(p[2]), 0 <= a, a <= b, b <= 1 else { return }
+            link = Link(edge: String(p[0]), a: a, b: b, clip: p[3] == "1")
+        case "La":
+            Layout.arrange(arg)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { self.sendGeometry() }  // macOS may adjust it
+        case "t":
+            if link.clip { clipboard.receive(arg) }
+        default:
+            break
+        }
+    }
+
+    private func end(_ why: String) {
+        guard onMac else { return }
+        onMac = false
+        HID.shared.send("r")
+        log("kvm: session end: \(why)")
+        onChange?()
+    }
+
+    private func checkLease() {
+        guard onMac, lock.withLock({ Date().timeIntervalSince(lastRx) }) > 1 else { return }
+        end("lease expired")
+        write("l")
+    }
+
+    private func sendGeometry() {
+        write("g " + Layout.displays().map { "\(Int($0.bounds.minX)),\(Int($0.bounds.minY)),\(Int($0.bounds.width)),\(Int($0.bounds.height)),\($0.id)" }.joined(separator: ";"))
+    }
+
+    private func sendIpad() {
+        guard let i = UserDefaults.standard.dictionary(forKey: "kvm.ipad"), let id = i["id"] as? Int,
+              let edge = i["edge"] as? String, let f = i["f"] as? Double else { return }
+        write(String(format: "Li %d %@ %.4f", id, edge, f))
+    }
+
+    private func ucChanged() {
+        var st: UInt64 = 0
+        notify_get_state(ucToken, &st)
+        let remote = st & 2 != 0
+        guard remote != ucRemote else { return }
+        ucRemote = remote
+        // The pointer just went to the iPad: the Mac cursor is sitting on the edge it left through.
+        if remote, let (id, edge, f) = Layout.edgeUnderCursor() {
+            UserDefaults.standard.set(["id": Int(id), "edge": edge, "f": f], forKey: "kvm.ipad")
+            sendIpad()
+        }
+    }
+
+    /// Posted as a move (not CGWarp) so the next hardware deltas aren't suppressed.
+    private func warp(to p: CGPoint) {
+        CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: p, mouseButton: .left)?.post(tap: .cghidEventTap)
+    }
+
+    // MARK: returning to the PC
+
+    private func installTap() {
+        let mask = CGEventMask(1 << CGEventType.mouseMoved.rawValue)
+        let me = Unmanaged.passUnretained(self).toOpaque()
+        tap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .listenOnly, eventsOfInterest: mask,
+                                callback: { _, type, e, me in
+                                    let k = Unmanaged<KVM>.fromOpaque(me!).takeUnretainedValue()
+                                    if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+                                        if let t = k.tap { CGEvent.tapEnable(tap: t, enable: true) }
+                                    } else {
+                                        k.moved(e)
+                                    }
+                                    return Unmanaged.passUnretained(e)
+                                }, userInfo: me)
+        guard let tap else { return }  // Input Monitoring not granted yet: retried every 5 s
+        CFRunLoopAddSource(CFRunLoopGetMain(), CFMachPortCreateRunLoopSource(nil, tap, 0), .commonModes)
+    }
+
+    func tapAlive() -> Bool { tap.map { CGEvent.tapIsEnabled(tap: $0) } ?? false }
+
+    // Pushing the linked edge for a few points (no buttons held) sends the cursor back.
+    private func moved(_ e: CGEvent) {
+        guard onMac, !ucRemote else { return }
+        let p = e.location, d = Layout.desktop()
+        let dx = e.getDoubleValueField(.mouseEventDeltaX), dy = e.getDoubleValueField(.mouseEventDeltaY)
+        var amount = 0.0, g = 0.0
+        switch link.edge {
+        case "top": amount = p.y <= d.minY + 0.5 ? -dy : 0; g = (p.x - d.minX) / d.width
+        case "bottom": amount = p.y >= d.maxY - 1.5 ? dy : 0; g = (p.x - d.minX) / d.width
+        case "left": amount = p.x <= d.minX + 0.5 ? -dx : 0; g = (p.y - d.minY) / d.height
+        default: amount = p.x >= d.maxX - 1.5 ? dx : 0; g = (p.y - d.minY) / d.height
+        }
+        guard amount > 0 else { push = 0; return }
+        push += amount
+        if push >= KVM.pushNeeded && g >= link.a && g <= link.b {
+            push = 0
+            write(String(format: "x %.4f", g))
+            end("returned to PC")
+        }
+    }
+}
