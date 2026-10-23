@@ -192,16 +192,29 @@ final class KVM {
         onChange?()
     }
 
+    /// The PC's "Restart ScreenBridge (PC and Mac)".
+    var onRestart: (() -> Void)?
+    /// The Mac display showing ScreenBridge display n (the PC's numbering).
+    var displayFor: ((Int) -> CGDirectDisplayID?)?
+
     private func handle(_ cmd: String) {
         let parts = cmd.split(separator: " ", maxSplits: 1).map(String.init)
         let arg = parts.count > 1 ? parts[1] : ""
         switch parts[0] {
         case "e":
-            guard let f = Double(arg), (0...1).contains(f), !onMac else { return }
+            // e f [display x y]: crossed at fraction f of the edge, or (computer-switch hotkey) landed on the PC's
+            // viewer for that ScreenBridge display at fraction x, y of it.
+            let p = arg.split(separator: " ").compactMap { Double($0) }
+            guard let f = p.first, (0...1).contains(f), !onMac else { return }
             onMac = true
             push = 0
             HID.shared.send("r")
-            warp(to: Layout.edgePoint(link.edge, f))
+            if p.count == 4, let id = displayFor?(Int(p[1])) {
+                let b = CGDisplayBounds(id)
+                warp(to: CGPoint(x: b.minX + b.width * min(max(p[2], 0), 0.999), y: b.minY + b.height * min(max(p[3], 0), 0.999)))
+            } else {
+                warp(to: Layout.edgePoint(link.edge, f))
+            }
             log("kvm: session start at \(f)")
             onChange?()
         case "l":
@@ -216,6 +229,8 @@ final class KVM {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1) { self.sendGeometry() }  // macOS may adjust it
         case "t":
             if link.clip { clipboard.receive(arg) }
+        case "R":
+            DispatchQueue.main.async { self.onRestart?() }
         default:
             break
         }

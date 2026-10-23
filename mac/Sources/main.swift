@@ -7,6 +7,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     let agent = Agent()
     let kvm = KVM()
+    let pointer = Pointer()
+    lazy var gestures = Gestures(pointer: pointer)
     var status = "Waiting for a PC"
 
     func applicationDidFinishLaunching(_ note: Notification) {
@@ -22,7 +24,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // Ask for Screen Recording up front so the first Extend from the PC just works.
         if !CGPreflightScreenCaptureAccess() { CGRequestScreenCaptureAccess() }
         agent.start()
+        kvm.displayFor = { [weak self] in self?.agent.displayID(forIndex: $0) }
+        kvm.onRestart = { Self.relaunch() }
         kvm.start()
+        pointer.start()
+        gestures.start()
     }
 
     func setIcon(active: Bool) {
@@ -61,6 +67,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 i.representedObject = d.id
                 i.state = link.on.contains(d.id) ? .on : .off
                 menu.addItem(i)
+                let r = NSMenuItem(title: "Retina (sharper text)", action: #selector(toggleRetina(_:)), keyEquivalent: "")
+                r.target = self
+                r.representedObject = d.id
+                r.indentationLevel = 1
+                r.state = Screen.retina(d.id) ? .on : .off
+                menu.addItem(r)
             }
             menu.addItem(.separator())
             menu.addItem(withTitle: "Disconnect from \(link.pc)", action: #selector(stopSession), keyEquivalent: "").target = self
@@ -71,7 +83,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let k = NSMenuItem(title: kvm.onPC ? "Keyboard & mouse: PC is controlling this Mac" : kvm.connected ? "Keyboard & mouse: PC linked" : "Keyboard & mouse: waiting for the PC", action: nil, keyEquivalent: "")
         k.isEnabled = false
         menu.addItem(k)
-        if !kvm.tapAlive() || !AXIsProcessTrusted() {
+        if !kvm.tapAlive() || !gestures.alive || !AXIsProcessTrusted() {
             menu.addItem(withTitle: "Grant Input Monitoring & Accessibility…", action: #selector(openInputPrivacy), keyEquivalent: "").target = self
         }
         switch HID.shared.service.status {
@@ -81,6 +93,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             menu.addItem(withTitle: "Allow Input Helper in Login Items…", action: #selector(openLoginItems), keyEquivalent: "").target = self
         default:
             menu.addItem(withTitle: "Install Input Helper…", action: #selector(installHID), keyEquivalent: "").target = self
+        }
+        if let name = pointer.lastMouseName {
+            let r = NSMenuItem(title: "Reverse Scroll · \(name)", action: #selector(toggleReverseScroll), keyEquivalent: "")
+            r.target = self
+            r.state = pointer.reverseScroll ? .on : .off
+            menu.addItem(r)
         }
         menu.addItem(.separator())
 
@@ -110,14 +128,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let about = NSMenuItem(title: "ScreenBridge \(version) · \(agent.name)", action: nil, keyEquivalent: "")
         about.isEnabled = false
         menu.addItem(about)
+        menu.addItem(withTitle: "Restart ScreenBridge (Mac and PC)", action: #selector(restartBoth), keyEquivalent: "").target = self
         menu.addItem(withTitle: "Quit ScreenBridge", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
     }
 
     @objc func stopSession() { agent.stop() }
 
+    @objc func restartBoth() {
+        kvm.write("R")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { Self.relaunch() }  // let the line go out
+    }
+
+    /// A fresh copy opens once this one has quit.
+    static func relaunch() {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/bin/sh")
+        p.arguments = ["-c", "sleep 1; open \"$0\"", Bundle.main.bundlePath]
+        try? p.run()
+        NSApp.terminate(nil)
+    }
+    @objc func toggleReverseScroll() { pointer.toggleReverseScroll() }
+
     @objc func toggleDisplay(_ sender: NSMenuItem) {
         guard let id = sender.representedObject as? Int else { return }
         agent.toggle(id: id, on: sender.state != .on)
+    }
+
+    @objc func toggleRetina(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? Int else { return }
+        agent.toggleRetina(id: id)
     }
 
     @objc func revoke(_ sender: NSMenuItem) {

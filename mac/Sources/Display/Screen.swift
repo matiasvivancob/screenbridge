@@ -140,6 +140,7 @@ final class Screen: NSObject, SCStreamOutput, SCStreamDelegate {
     var enc = EncoderSettings()
     var last: CVPixelBuffer?
     var forceKey = true
+    var hidden = false // on q: the PC viewer is minimized, so capture idles and nothing is encoded
     var lastForced: UInt64 = 0
     var pts: CMTimeValue = 0
     // Only touched under sendLock:
@@ -158,8 +159,8 @@ final class Screen: NSObject, SCStreamOutput, SCStreamDelegate {
         let d = CGVirtualDisplayDescriptor()
         d.queue = DispatchQueue.main
         d.name = "ScreenBridge \(index + 1)"
-        d.maxPixelsWide = UInt32(w)
-        d.maxPixelsHigh = UInt32(h)
+        d.maxPixelsWide = UInt32(w * 2) // room for Retina modes
+        d.maxPixelsHigh = UInt32(h * 2)
         d.sizeInMillimeters = CGSize(width: Double(w) / 110 * 25.4, height: Double(h) / 110 * 25.4)
         // Sonoma+ needs a nonzero vendor and distinct serials; fixed values let macOS remember the arrangement.
         d.vendorID = 0x5342
@@ -177,10 +178,20 @@ final class Screen: NSObject, SCStreamOutput, SCStreamDelegate {
         link.onMessage { [weak self] m in self?.handle(m) }
     }
 
+    static func retina(_ index: Int) -> Bool { UserDefaults.standard.bool(forKey: "retina.\(index)") }
+
+    /// Retina draws at 2x the "looks like" size (picked in System Settings > Displays); capture still scales to w×h,
+    /// so the stream and the PC side don't change.
     func setMode(fps: Int) {
         let s = CGVirtualDisplaySettings()
-        s.hiDPI = 0
-        s.modes = [CGVirtualDisplayMode(width: UInt32(w), height: UInt32(h), refreshRate: CGFloat(fps))]
+        let retina = Self.retina(index)
+        s.hiDPI = retina ? 1 : 0
+        let looks = retina ? [1, 0.875, 0.75, 2.0 / 3] : [1.0]
+        s.modes = looks.map {
+            let k = retina ? 2.0 : 1.0
+            return CGVirtualDisplayMode(width: UInt32(Int(Double(w) * $0) & ~1) * UInt32(k), height: UInt32(Int(Double(h) * $0) & ~1) * UInt32(k),
+                                        refreshRate: CGFloat(fps))
+        }
         if !display.apply(s) { log("display \(index + 1): \(fps) Hz mode rejected") }
     }
 
@@ -267,6 +278,13 @@ final class Screen: NSObject, SCStreamOutput, SCStreamDelegate {
             case "F": if let v, v == 60 || v == 120 { e.fps = v }
             case "S": e.speed = m == "S1"
             case "L": e.lowLatencyRC = m == "L1"
+            case "V":
+                guard m == "V0" || m == "V1", self.hidden != (m == "V0") else { return }
+                self.hidden = m == "V0"
+                self.cfg.minimumFrameInterval = self.frameInterval
+                self.stream?.updateConfiguration(self.cfg) { err in if let err { log("viewer visibility change: \(err)") } }
+                if !self.hidden { self.requestKey() } // the screen may have changed while hidden
+                return
             case "P":
                 guard m == "P0" || m == "P1" else { return }
                 let overlay = m == "P1"
@@ -288,7 +306,7 @@ final class Screen: NSObject, SCStreamOutput, SCStreamDelegate {
             self.enc = e
             if e.fps != old.fps {
                 DispatchQueue.main.async { self.setMode(fps: e.fps) }
-                self.cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(e.fps))
+                self.cfg.minimumFrameInterval = self.frameInterval
                 self.stream?.updateConfiguration(self.cfg) { err in if let err { log("frame rate change: \(err)") } }
             }
             let sameEncoder = (e.codec, e.fps, e.speed, e.lowLatencyRC) == (old.codec, old.fps, old.speed, old.lowLatencyRC)
@@ -339,7 +357,7 @@ final class Screen: NSObject, SCStreamOutput, SCStreamDelegate {
                 let cfg = self.cfg
                 cfg.width = self.w
                 cfg.height = self.h
-                cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(self.enc.fps))
+                cfg.minimumFrameInterval = self.frameInterval
                 cfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
                 cfg.showsCursor = !self.hasCursorOverlay
                 cfg.queueDepth = 6 // we keep one surface as `last`, the encoder holds a few
@@ -394,8 +412,11 @@ final class Screen: NSObject, SCStreamOutput, SCStreamDelegate {
               let raw = info[.status] as? Int, SCFrameStatus(rawValue: raw) == .complete,
               let pb = sb.imageBuffer else { return }
         last = pb
-        encode(pb)
+        if !hidden { encode(pb) }
     }
+
+    /// On q. 1 fps while hidden keeps `last` fresh for the keyframe sent on restore.
+    var frameInterval: CMTime { hidden ? CMTime(value: 1, timescale: 1) : CMTime(value: 1, timescale: CMTimeScale(enc.fps)) }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
         DispatchQueue.main.async { self.onError?("Capture stopped: \(error.localizedDescription)") }

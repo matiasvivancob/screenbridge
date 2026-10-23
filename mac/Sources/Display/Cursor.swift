@@ -22,6 +22,8 @@ final class CursorFeed: @unchecked Sendable {
     private let shapeLock = NSLock()
     private var shapeID: UInt16 = 0
     private var timer: DispatchSourceTimer?
+    private var fast = true            // 4 ms while the pointer moves, 50 ms after a second of stillness
+    private var movedAt: UInt64 = 0
     private var entries: [ObjectIdentifier: Entry] = [:]
     private let visibility: (@convention(c) () -> boolean_t)?
 
@@ -89,6 +91,8 @@ final class CursorFeed: @unchecked Sendable {
             timer = nil
         } else if timer == nil {
             let t = DispatchSource.makeTimerSource(queue: q)
+            fast = true
+            movedAt = DispatchTime.now().uptimeNanoseconds
             t.schedule(deadline: .now(), repeating: .milliseconds(4), leeway: .milliseconds(1))
             t.setEventHandler { [weak self] in self?.tick() }
             timer = t
@@ -103,11 +107,14 @@ final class CursorFeed: @unchecked Sendable {
         let shape = shapeID
         shapeLock.unlock()
         let now = DispatchTime.now().uptimeNanoseconds
+        var moved = false
         for entry in entries.values where entry.enabled {
             guard let screen = entry.screen else { entry.enabled = false; continue }
             let bounds = CGDisplayBounds(screen.display.displayID)
-            let state = State(x: coordinate(location.x - bounds.origin.x), y: coordinate(location.y - bounds.origin.y),
+            let scale = bounds.width > 0 ? CGFloat(screen.w) / bounds.width : 1 // points -> streamed pixels (Retina)
+            let state = State(x: coordinate((location.x - bounds.origin.x) * scale), y: coordinate((location.y - bounds.origin.y) * scale),
                               visible: visible, onDisplay: bounds.contains(location), shape: shape)
+            if state != entry.last { moved = true }
             if entry.last?.onDisplay == true && !state.onDisplay { entry.leavePackets = 3 }
             if state.onDisplay { entry.leavePackets = 0 }
             let heartbeat = state.onDisplay && now - entry.sentAt >= 250_000_000
@@ -125,6 +132,12 @@ final class CursorFeed: @unchecked Sendable {
             entry.last = state
             entry.sentAt = now
             if entry.leavePackets > 0 { entry.leavePackets -= 1 }
+        }
+        if moved { movedAt = now }
+        let wantFast = now - movedAt < 1_000_000_000
+        if wantFast != fast, let t = timer {
+            fast = wantFast
+            t.schedule(deadline: .now(), repeating: .milliseconds(fast ? 4 : 50), leeway: .milliseconds(fast ? 1 : 10))
         }
         updateTimer()
     }

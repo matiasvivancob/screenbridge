@@ -24,6 +24,8 @@ final class Agent {
 
     let name = Host.current().localizedName ?? "Mac"
     private var session: Session?
+
+    func displayID(forIndex i: Int) -> CGDirectDisplayID? { session?.screens[i]?.display.displayID }
     private var cursorShape: CursorShape?
     private lazy var cursorWatcher = CursorShapeWatcher { [weak self] shape in
         guard let self else { return }
@@ -60,6 +62,11 @@ final class Agent {
     /// Asks the PC to turn one of its displays on or off (the PC owns the viewer windows).
     func toggle(id: Int, on: Bool) {
         session?.send(["type": "toggle", "id": id, "on": on])
+    }
+
+    func toggleRetina(id: Int) {
+        UserDefaults.standard.set(!Screen.retina(id), forKey: "retina.\(id)")
+        if let s = session?.screens[id] { s.setMode(fps: s.enc.fps) }
     }
 
     // MARK: approvals (UserDefaults: pc_id -> pc name)
@@ -311,8 +318,8 @@ final class Session {
             return
         }
         s.onCursorOverlayChange = { [weak self] in self?.agent.updateCursorWatcher() }
-        s.onError = { [weak self] msg in
-            guard let self, self.screens[id] === s else { return }
+        s.onError = { [weak self, weak s] msg in // weak s: a cycle here kept turned-off displays alive
+            guard let self, let s, self.screens[id] === s else { return }
             self.screens.removeValue(forKey: id)?.stop()
             self.send(["type": "error", "message": msg])
             self.changed()
