@@ -1,6 +1,7 @@
 //! Standalone settings editor for the Windows app.
 
 use crate::config::{self, Codec, Config, DiscoveredMac, DisplayCfg, Monitor};
+use crate::kvm::{self, KvmCfg, KvmState, Rect};
 use eframe::egui;
 use std::time::{Duration, Instant};
 
@@ -38,6 +39,22 @@ struct Settings {
     error: Option<String>,
     saved_notice: bool,
     confirm_close: bool,
+    tab: Tab,
+    kvm: KvmCfg,
+    kvm_saved: KvmCfg,
+    kvm_state: KvmState,
+    /// Layout canvas: grab offset (world px) while dragging the Mac block, or a single Mac screen and its working layout.
+    grab: Option<(i32, i32)>,
+    arrange: bool,
+    mac_edit: Option<(usize, Vec<Rect>)>,
+}
+
+#[derive(PartialEq, Clone, Copy)]
+enum Tab {
+    Displays,
+    Layout,
+    Keys,
+    Clipboard,
 }
 
 impl Settings {
@@ -45,7 +62,15 @@ impl Settings {
         // The app creator runs after eframe establishes Windows DPI awareness.
         // Config::load may also enumerate monitors when creating defaults.
         let config = Config::load();
+        let kvm = KvmCfg::load();
         Self {
+            tab: Tab::Displays,
+            kvm_saved: kvm.clone(),
+            kvm,
+            kvm_state: kvm::load_state(),
+            grab: None,
+            arrange: false,
+            mac_edit: None,
             saved: config.clone(),
             config,
             monitors: config::monitors(),
@@ -59,6 +84,8 @@ impl Settings {
 
     fn save(&mut self) {
         let result = (|| {
+            self.kvm.save().map_err(|error| format!("Could not save keyboard & mouse settings: {error}"))?;
+            self.kvm_saved = self.kvm.clone();
             for (index, display) in self.config.displays.iter().enumerate() {
                 if !(640..=7680).contains(&display.width)
                     || !(640..=7680).contains(&display.height)
@@ -111,12 +138,13 @@ impl eframe::App for Settings {
         let now = Instant::now();
         if now >= self.next_discovery {
             self.macs = config::load_discovered();
+            self.kvm_state = kvm::load_state();
             self.next_discovery = now + DISCOVERY_INTERVAL;
         }
         ctx.request_repaint_after(self.next_discovery.saturating_duration_since(now));
 
         if ctx.input(|input| input.viewport().close_requested())
-            && self.config != self.saved
+            && self.dirty()
             && !self.confirm_close
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -126,7 +154,7 @@ impl eframe::App for Settings {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        let before = self.config.clone();
+        let before = (self.config.clone(), self.kvm.clone());
         let mut save_clicked = false;
         let mut close_clicked = false;
 
@@ -147,6 +175,16 @@ impl eframe::App for Settings {
         });
 
         egui::CentralPanel::default().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                for (t, name) in [(Tab::Displays, "Displays"), (Tab::Layout, "Layout"), (Tab::Keys, "Keys"), (Tab::Clipboard, "Clipboard")] {
+                    ui.selectable_value(&mut self.tab, t, name);
+                }
+            });
+            ui.separator();
+            if self.tab != Tab::Displays {
+                self.kvm_tab(ui);
+                return;
+            }
             egui::ScrollArea::vertical().show(ui, |ui| {
                 ui.heading("Mac");
                 let now = config::unix_now();
@@ -401,7 +439,7 @@ impl eframe::App for Settings {
             });
         });
 
-        if self.config != before {
+        if (self.config.clone(), self.kvm.clone()) != before {
             self.error = None;
             self.saved_notice = false;
             self.confirm_close = false;
@@ -412,12 +450,162 @@ impl eframe::App for Settings {
             ctx.request_repaint();
         }
         if close_clicked {
-            if self.config == self.saved || self.confirm_close {
+            if !self.dirty() || self.confirm_close {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             } else {
                 self.confirm_close = true;
                 ctx.request_repaint();
             }
         }
+    }
+}
+
+impl Settings {
+    fn dirty(&self) -> bool {
+        self.config != self.saved || self.kvm != self.kvm_saved
+    }
+
+    /// Layout, Keys and Clipboard: the PC -> Mac keyboard and mouse (KVM).
+    fn kvm_tab(&mut self, ui: &mut egui::Ui) {
+        match self.tab {
+            Tab::Layout => self.layout(ui),
+            Tab::Keys => {
+                const MAC: [&str; 3] = ["Control", "Option", "Command"];
+                egui::Grid::new("kvm_mods").num_columns(2).show(ui, |ui| {
+                    for (i, pc) in ["Ctrl", "Alt", "Win"].into_iter().enumerate() {
+                        ui.label(format!("{pc} sends"));
+                        egui::ComboBox::from_id_salt(pc).selected_text(MAC[self.kvm.mods[i].min(2)]).show_ui(ui, |ui| {
+                            for (v, name) in MAC.into_iter().enumerate() {
+                                ui.selectable_value(&mut self.kvm.mods[i], v, name);
+                            }
+                        });
+                        ui.end_row();
+                    }
+                });
+                ui.label("Pause/Break brings the keyboard and mouse back to the PC.");
+            }
+            _ => {
+                ui.checkbox(&mut self.kvm.clip, "Share the clipboard with the Mac");
+                ui.label("Text, images (PNG) and files up to 8 MB.");
+            }
+        }
+    }
+
+    fn layout(&mut self, ui: &mut egui::Ui) {
+        ui.checkbox(&mut self.kvm.enabled, "Share this PC's keyboard and mouse with the Mac")
+            .on_hover_text("Push the pointer through the linked edge to move to the Mac. Don't run KvmBridge at the same time.");
+        ui.horizontal(|ui| {
+            ui.label("Mac address");
+            ui.text_edit_singleline(&mut self.kvm.host);
+            ui.label("Port");
+            ui.add(egui::DragValue::new(&mut self.kvm.port));
+        });
+        ui.horizontal(|ui| {
+            ui.label("Pointer speed on the Mac");
+            ui.add(egui::Slider::new(&mut self.kvm.gain, 0.25..=4.0).logarithmic(true));
+        });
+        ui.checkbox(&mut self.arrange, "Arrange the Mac's own screens (sent to the Mac)");
+
+        let state = &self.kvm_state;
+        let mons = kvm::pc_screens(&self.monitors);
+        let pc = kvm::union(mons.iter().copied());
+        let (screens, ids, origin) = kvm::mac_screens(&state.mac_geo);
+        let macs = self.mac_edit.as_ref().map(|e| e.1.clone()).unwrap_or_else(|| screens.clone());
+        let block = kvm::union(screens.iter().copied());
+        let m = kvm::place(pc, block.w, block.h, &self.kvm.side, self.kvm.offset);
+
+        let desc_h = 24.0;
+        let size = ui.available_size() - egui::vec2(0.0, desc_h);
+        let (resp, painter) = ui.allocate_painter(size.max(egui::vec2(100.0, 100.0)), egui::Sense::drag());
+        let area = resp.rect;
+        let pad = if state.ipad.is_empty() { 40 } else { 1220 };
+        let (ww, wh) = ((pc.w + 2 * (block.w + pad)) as f32, (pc.h + 2 * (block.h + pad)) as f32);
+        let scale = (area.width() / ww).min(area.height() / wh);
+        let (cx, cy) = (pc.x as f32 + pc.w as f32 / 2.0, pc.y as f32 + pc.h as f32 / 2.0);
+        let to_view = |r: Rect| {
+            let p = |x: i32, y: i32| area.center() + egui::vec2((x as f32 - cx) * scale, (y as f32 - cy) * scale);
+            egui::Rect::from_min_max(p(r.x, r.y), p(r.right(), r.bottom()))
+        };
+        let to_world = |p: egui::Pos2| (((p.x - area.center().x) / scale + cx) as i32, ((p.y - area.center().y) / scale + cy) as i32);
+        let snap = (12.0 / scale) as i32;
+
+        // Drag: the whole Mac block around the PC, or (arranging) one Mac screen around the others.
+        if let Some(p) = resp.interact_pointer_pos() {
+            let (wx, wy) = to_world(p);
+            if resp.drag_started() {
+                if self.arrange {
+                    if macs.len() > 1
+                        && let Some(i) = macs.iter().position(|s| Rect { x: s.x + m.x, y: s.y + m.y, ..*s }.contains(wx, wy))
+                    {
+                        self.grab = Some((wx - m.x - macs[i].x, wy - m.y - macs[i].y));
+                        self.mac_edit = Some((i, macs.clone()));
+                    }
+                } else if m.contains(wx, wy) {
+                    self.grab = Some((wx - m.x, wy - m.y));
+                }
+            } else if let Some((gx, gy)) = self.grab {
+                if let Some((i, edit)) = &mut self.mac_edit {
+                    let cur = edit[*i];
+                    let rest = kvm::union(edit.iter().enumerate().filter(|(j, _)| j != i).map(|(_, r)| *r));
+                    let (side, off) = kvm::snap(rest, cur.w, cur.h, wx - gx - m.x, wy - gy - m.y, snap);
+                    edit[*i] = kvm::place(rest, cur.w, cur.h, side, Some(off));
+                } else {
+                    let (side, off) = kvm::snap(pc, block.w, block.h, wx - gx, wy - gy, snap);
+                    self.kvm.side = side.to_owned();
+                    self.kvm.offset = Some(off);
+                }
+            }
+        }
+        if resp.drag_stopped() {
+            if let Some((_, edit)) = self.mac_edit.take()
+                && !ids.contains(&0)
+            {
+                // New origins in Mac coordinates; Hammerspoon keeps the main display at 0,0.
+                let parts: Vec<String> = edit.iter().zip(&ids).map(|(r, id)| format!("{id},{},{}", r.x + origin.0, r.y + origin.1)).collect();
+                kvm::request(&format!("La {}", parts.join(";")));
+            }
+            self.grab = None;
+        }
+
+        let stroke = egui::Stroke::new(1.0, egui::Color32::from_gray(90));
+        let font = egui::FontId::proportional(12.0);
+        let text = egui::Color32::BLACK;
+        for (i, r) in mons.iter().enumerate() {
+            let v = to_view(*r);
+            painter.rect(v, 0.0, egui::Color32::from_rgb(210, 214, 220), stroke, egui::StrokeKind::Inside);
+            painter.text(v.center(), egui::Align2::CENTER_CENTER, format!("PC {}\n{}×{}", i + 1, r.w, r.h), font.clone(), text);
+        }
+        let dragging = self.mac_edit.as_ref().map(|e| e.0);
+        let macs = self.mac_edit.as_ref().map(|e| e.1.clone()).unwrap_or(macs);
+        for (i, s) in macs.iter().enumerate() {
+            let v = to_view(Rect { x: m.x + s.x, y: m.y + s.y, ..*s });
+            let hot = dragging == Some(i) || (self.grab.is_some() && dragging.is_none());
+            let fill = if hot { egui::Color32::from_rgb(120, 170, 235) } else { egui::Color32::from_rgb(150, 190, 240) };
+            painter.rect(v, 0.0, fill, stroke, egui::StrokeKind::Inside);
+            let main = s.x + origin.0 == 0 && s.y + origin.1 == 0 && dragging.is_none();
+            let name = if macs.len() > 1 { format!("Mac {}", i + 1) } else { "Mac".into() };
+            painter.text(v.center(), egui::Align2::CENTER_CENTER, format!("{name}{}\n{}×{}", if main { " (main)" } else { "" }, s.w, s.h), font.clone(), text);
+        }
+        if dragging.is_none()
+            && let Some(ip) = kvm::ipad_rect(state, m)
+        {
+            let v = to_view(ip);
+            painter.rect(v, 0.0, egui::Color32::from_rgb(225, 210, 245), stroke, egui::StrokeKind::Inside);
+            painter.text(v.center(), egui::Align2::CENTER_CENTER, "iPad\n(Universal Control)", font.clone(), text);
+        }
+        let link = kvm::build(&self.kvm, &state.mac_geo, &self.monitors);
+        if link.ok && !self.arrange {
+            let v = to_view(pc);
+            let along = |o: i32| if kvm::hz(&self.kvm.side) { area.center().x + (o as f32 - cx) * scale } else { area.center().y + (o as f32 - cy) * scale };
+            let (a, b) = (along(link.o0), along(link.o1));
+            let (p, q) = match self.kvm.side.as_str() {
+                "top" => (egui::pos2(a, v.top()), egui::pos2(b, v.top())),
+                "left" => (egui::pos2(v.left(), a), egui::pos2(v.left(), b)),
+                "right" => (egui::pos2(v.right(), a), egui::pos2(v.right(), b)),
+                _ => (egui::pos2(a, v.bottom()), egui::pos2(b, v.bottom())),
+            };
+            painter.line_segment([p, q], egui::Stroke::new(5.0, egui::Color32::from_rgb(30, 170, 80)));
+        }
+        ui.label(link.desc);
     }
 }

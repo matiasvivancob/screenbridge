@@ -1,12 +1,14 @@
 //! ScreenBridge for Windows: shows a Mac's extra displays on this PC's monitors.
 //!   screenbridge.exe                    tray app (normal use)
 //!   screenbridge.exe --settings         settings window (started from the tray)
+//!   screenbridge.exe --kvm              only the PC -> Mac keyboard/mouse (KVM), whatever the setting
 //!   screenbridge.exe --view PORT N      one bare viewer on monitor N, for testing with tools/test_sender.py
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")] // no console window
 
 mod config;
 mod cursor;
+mod kvm;
 mod session;
 mod settings;
 mod tray;
@@ -24,6 +26,10 @@ fn main() {
     unsafe {
         // Physical pixels everywhere, so a 2560x1440 stream maps 1:1 onto a 2560x1440 monitor at any scaling.
         _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+    if args.iter().any(|a| a == "--kvm") {
+        kvm::run_standalone();
+        return;
     }
     if let Some(i) = args.iter().position(|a| a == "--view") {
         // Built without a console window; borrow the one we were started from so SB_VERBOSE statistics print.

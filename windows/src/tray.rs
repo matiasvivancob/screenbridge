@@ -21,6 +21,7 @@ const ID_SETTINGS: usize = 2;
 const ID_AUTOSTART: usize = 3;
 const ID_QUIT: usize = 4;
 const ID_LINK: usize = 5;
+const ID_KVM: usize = 6;
 const ID_DISPLAY_BASE: usize = 100;
 
 struct App {
@@ -66,6 +67,9 @@ pub fn run() {
             })
         });
         *APP.lock().unwrap() = Some(App { state, link: tx, thread: Some(thread) });
+        crate::kvm::start(move || {
+            _ = PostMessageW(Some(HWND(h as _)), WM_STATUS, WPARAM(0), LPARAM(0));
+        });
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -119,7 +123,7 @@ unsafe fn on_status(hwnd: HWND) {
     };
     let mut d = icon_data(hwnd);
     d.uFlags = NIF_TIP;
-    copy(&mut d.szTip, &format!("ScreenBridge: {text}"));
+    copy(&mut d.szTip, &format!("ScreenBridge: {text}\nKVM: {}", crate::kvm::status_text()));
     if let Some((title, body)) = balloon {
         d.uFlags |= NIF_INFO;
         d.dwInfoFlags = NIIF_INFO;
@@ -155,6 +159,7 @@ fn quick_toggle() {
 
 /// Stops the link thread (closing viewers and telling the Mac) before the process goes away.
 fn shutdown() {
+    crate::kvm::shutdown();
     let t = {
         let mut g = APP.lock().unwrap();
         let app = g.as_mut().unwrap();
@@ -214,6 +219,10 @@ unsafe fn show_menu(hwnd: HWND) {
         let connected = !matches!(s.status, Status::Off);
         _ = AppendMenuW(m, MF_STRING, ID_LINK, &HSTRING::from(if connected { "Disconnect from the Mac" } else { "Connect to the Mac" }));
         _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
+        _ = AppendMenuW(m, MF_STRING | MF_GRAYED, 0, &HSTRING::from(format!("Keyboard & mouse: {}", crate::kvm::status_text())));
+        let kvm_on = crate::kvm::is_enabled();
+        _ = AppendMenuW(m, MF_STRING | if kvm_on { MF_CHECKED } else { MF_UNCHECKED }, ID_KVM, w!("Share keyboard && mouse with the Mac"));
+        _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
         _ = AppendMenuW(m, MF_STRING, ID_SETTINGS, w!("Settings…"));
         _ = AppendMenuW(m, MF_STRING | if autostart() { MF_CHECKED } else { MF_UNCHECKED }, ID_AUTOSTART, w!("Start with Windows"));
         _ = AppendMenuW(m, MF_STRING, ID_QUIT, w!("Quit ScreenBridge"));
@@ -229,6 +238,7 @@ unsafe fn show_menu(hwnd: HWND) {
             ID_SETTINGS => open_settings(),
             ID_AUTOSTART => set_autostart(!autostart()),
             ID_LINK => send(if connected { Command::Disconnect } else { Command::Connect }),
+            ID_KVM => crate::kvm::set_enabled(!kvm_on),
             ID_QUIT => {
                 shutdown();
                 PostQuitMessage(0);

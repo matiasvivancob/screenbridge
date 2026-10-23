@@ -2671,6 +2671,7 @@ dependencies = [
  "base64",
  "eframe",
  "embed-resource",
+ "png",
  "serde",
  "serde_json",
  "windows",
