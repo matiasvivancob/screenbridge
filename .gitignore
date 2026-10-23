@@ -3,3 +3,4 @@
 /mac/build/
 *.log
 .DS_Store
+/mac/.deps/

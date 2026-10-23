@@ -66,6 +66,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if !CGPreflightScreenCaptureAccess() {
             menu.addItem(withTitle: "Grant Screen Recording Permission…", action: #selector(openPrivacy), keyEquivalent: "").target = self
         }
+        switch HID.shared.service.status {
+        case .enabled:
+            menu.addItem(withTitle: "Test Input Helper", action: #selector(testHID), keyEquivalent: "").target = self
+        case .requiresApproval:
+            menu.addItem(withTitle: "Allow Input Helper in Login Items…", action: #selector(openLoginItems), keyEquivalent: "").target = self
+        default:
+            menu.addItem(withTitle: "Install Input Helper…", action: #selector(installHID), keyEquivalent: "").target = self
+        }
         menu.addItem(.separator())
 
         let pcs = NSMenuItem(title: "Allowed PCs", action: nil, keyEquivalent: "")
@@ -116,6 +124,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let a = NSAlert(error: error)
             a.informativeText = "Move ScreenBridge to the Applications folder and try again."
             a.runModal()
+        }
+    }
+
+    @objc func installHID() {
+        do { try HID.shared.register() } catch { NSAlert(error: error).runModal() }
+    }
+
+    @objc func openLoginItems() { SMAppService.openSystemSettingsLoginItems() }
+
+    /// Moves the pointer around a small square through the virtual mouse.
+    @objc func testHID() {
+        for (i, d) in [(40, 0), (0, 40), (-40, 0), (0, -40)].enumerated() {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25 * Double(i)) { HID.shared.send("m \(d.0) \(d.1)") }
         }
     }
 

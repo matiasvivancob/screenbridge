@@ -9,8 +9,18 @@ cd "$(dirname "$0")"
 VERSION=$(tr -d '[:space:]' < ../VERSION)
 APP=build/ScreenBridge.app
 BREW=/opt/homebrew
+# Karabiner VirtualHIDDevice client headers for the input helper, pinned to the driver release in use (1.8.0).
+KDK=.deps/kdk
+KDK_REV=ac836ed
+if [ ! -d "$KDK" ]; then
+  git clone --quiet https://github.com/pqrs-org/Karabiner-DriverKit-VirtualHIDDevice.git "$KDK"
+  git -C "$KDK" checkout --quiet "$KDK_REV"
+fi
+# Apple Development identity if there is one (stable permissions and an approvable helper), else ad-hoc.
+SIGN=${SIGN:-$(security find-identity -v -p codesigning 2>/dev/null | sed -n 's/.*"\(Apple Development:[^"]*\)".*/\1/p' | head -1)}
+SIGN=${SIGN:--}
 rm -rf build
-mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Frameworks" "$APP/Contents/Resources" build/obj
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Frameworks" "$APP/Contents/Resources" "$APP/Contents/Library/LaunchDaemons" build/obj
 
 SVT_LIB=$(ls "$BREW"/lib/libSvtAv1Enc.*.dylib 2>/dev/null | grep -E 'libSvtAv1Enc\.[0-9]+\.dylib$' | head -1 || true)
 VPX_LIB=$(ls "$BREW"/lib/libvpx.*.dylib 2>/dev/null | grep -E 'libvpx\.[0-9]+\.dylib$' | head -1 || true)
@@ -28,9 +38,14 @@ for ARCH in arm64 x86_64; do
   fi
   clang -c -O2 -mmacosx-version-min=13.0 -arch "$ARCH" $DEFS Sources/softenc.c -o "build/obj/softenc-$ARCH.o"
   swiftc -O -target "$ARCH-apple-macos13.0" -import-objc-header Sources/Bridge.h \
-    Sources/*.swift "build/obj/softenc-$ARCH.o" $LINK -o "build/obj/ScreenBridge-$ARCH"
+    $(find Sources -name '*.swift') "build/obj/softenc-$ARCH.o" $LINK -o "build/obj/ScreenBridge-$ARCH"
 done
 lipo -create build/obj/ScreenBridge-arm64 build/obj/ScreenBridge-x86_64 -output "$APP/Contents/MacOS/ScreenBridge"
+
+# Root input helper (Karabiner virtual HID), registered by the app with SMAppService.
+clang++ -std=c++2b -O2 -mmacosx-version-min=13.0 -arch arm64 -arch x86_64 -I"$KDK/include" -I"$KDK/vendor/vendor/include" \
+  HIDHelper/main.cpp -o "$APP/Contents/MacOS/screenbridge-hid" -framework IOKit -framework CoreFoundation
+cp HIDHelper/com.matiasvivancob.screenbridge.hid.plist "$APP/Contents/Library/LaunchDaemons/"
 
 if [ "$SOFT" = 1 ]; then
   for LIB in "$SVT_LIB" "$VPX_LIB"; do
@@ -54,9 +69,11 @@ for S in 16 32 128 256 512; do
 done
 iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/AppIcon.icns"
 
-# Ad-hoc signature: enough to run locally; see docs/INSTALL.md for opening it on other Macs.
-for F in "$APP"/Contents/Frameworks/*.dylib; do [ -f "$F" ] && codesign --force --sign - "$F"; done
-codesign --force --sign - "$APP"
+# See docs/INSTALL.md for opening an ad-hoc signed build on other Macs.
+for F in "$APP"/Contents/Frameworks/*.dylib; do [ -f "$F" ] && codesign --force --sign "$SIGN" "$F"; done
+codesign --force --sign "$SIGN" --options runtime --identifier com.matiasvivancob.screenbridge.hid "$APP/Contents/MacOS/screenbridge-hid"
+codesign --force --sign "$SIGN" "$APP"
+echo "signed with: $SIGN"
 
 mkdir -p build/dmg
 cp -R "$APP" build/dmg/
