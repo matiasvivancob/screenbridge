@@ -306,7 +306,10 @@ final class Session {
         }
         if let old = screens.removeValue(forKey: id) { old.stop() }
         // The slot number is the display's identity (vendor/product/serial), so macOS remembers its arrangement.
-        let s = Screen(index: id, w: w & ~1, h: h & ~1, link: link, settings: enc)
+        guard let s = Screen(index: id, w: w & ~1, h: h & ~1, link: link, settings: enc) else {
+            send(["type": "error", "message": "Could not create a virtual display on the Mac."])
+            return
+        }
         s.onCursorOverlayChange = { [weak self] in self?.agent.updateCursorWatcher() }
         s.onError = { [weak self] msg in
             guard let self, self.screens[id] === s else { return }

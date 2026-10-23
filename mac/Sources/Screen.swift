@@ -149,7 +149,7 @@ final class Screen: NSObject, SCStreamOutput, SCStreamDelegate {
     let sendLock = NSLock()
 
     /// Must be called on the main thread (the display's dispatch queue).
-    init(index: Int, w: Int, h: Int, link: Link, settings: EncoderSettings) {
+    init?(index: Int, w: Int, h: Int, link: Link, settings: EncoderSettings) {
         self.index = index
         self.w = w
         self.h = h
@@ -165,7 +165,11 @@ final class Screen: NSObject, SCStreamOutput, SCStreamDelegate {
         d.vendorID = 0x5342
         d.productID = 0x1000 + UInt32(index)
         d.serialNum = UInt32(index + 1)
-        display = CGVirtualDisplay(descriptor: d)
+        guard let vd = CGVirtualDisplay(descriptor: d) else {
+            log("display \(index + 1): macOS refused to create the virtual display")
+            return nil
+        }
+        display = vd
         enc = settings
         super.init()
         setMode(fps: enc.fps)
