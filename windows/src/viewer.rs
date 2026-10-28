@@ -601,27 +601,33 @@ unsafe fn show_menu(hwnd: HWND, st: &State) {
         }
         101..=199 => {
             st.s.borrow_mut().mbps = id - 100;
+            remember(|c| c.mbps = id - 100);
             Some(format!("B{}", id - 100))
         }
         201..=204 => {
             let codec = crate::config::Codec::from_id((id - 201) as u8);
             st.s.borrow_mut().codec = codec;
+            remember(|c| c.codec = codec);
             Some(codec.wire().into())
         }
         301 | 302 => {
             st.s.borrow_mut().fps120 = id == 302;
+            remember(|c| c.fps = if id == 302 { 120 } else { 60 });
             Some(if id == 302 { "F120" } else { "F60" }.into())
         }
         401 | 402 => {
             st.s.borrow_mut().speed = id == 402;
+            remember(|c| c.speed = id == 402);
             Some(if id == 402 { "S1" } else { "S0" }.into())
         }
         501 | 502 => {
             st.s.borrow_mut().low_latency_rc = id == 501;
+            remember(|c| c.low_latency_rc = id == 501);
             Some(if id == 501 { "L1" } else { "L0" }.into())
         }
         601 | 602 => {
             st.s.borrow_mut().cursor_overlay = id == 601;
+            remember(|c| c.cursor_overlay = id == 601);
             Some(if id == 601 { "P1" } else { "P0" }.into())
         }
         _ => None,
@@ -629,6 +635,13 @@ unsafe fn show_menu(hwnd: HWND, st: &State) {
     if let Some(m) = msg {
         let _ = st.cmd.send(m.into_bytes());
     }
+}
+
+/// Menu choices become the defaults for the next connection.
+fn remember(f: impl FnOnce(&mut crate::config::Config)) {
+    let mut c = crate::config::Config::load();
+    f(&mut c);
+    let _ = c.save();
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
