@@ -273,9 +273,10 @@ fn link_once(macs: &Macs, cmds: &Receiver<Command>, state: &Shared, notify: &imp
             .collect();
         json!({"type": "layout", "displays": displays})
     };
-    let settings_json = |cfg: &Config| {
-        json!({"codec": cfg.codec.json(),
-               "mbps": cfg.mbps, "fps": cfg.fps, "speed": cfg.speed, "low_latency_rc": cfg.low_latency_rc})
+    let settings_json = |cfg: &Config, id: usize| {
+        let (codec, mbps, fps) = cfg.stream(id);
+        json!({"codec": codec.json(),
+               "mbps": mbps, "fps": fps, "speed": cfg.speed, "low_latency_rc": cfg.low_latency_rc})
     };
 
     // Opens the viewer, then asks the Mac for the display (so the viewer's port is listening before video arrives).
@@ -304,9 +305,9 @@ fn link_once(macs: &Macs, cmds: &Receiver<Command>, state: &Shared, notify: &imp
             fullscreen: d.fullscreen,
             title: format!("ScreenBridge · Display {}", id + 1),
             settings: viewer::Settings {
-                mbps: cfg.mbps,
-                codec: cfg.codec,
-                fps120: cfg.fps == 120,
+                mbps: cfg.stream(id).1,
+                codec: cfg.stream(id).0,
+                fps120: cfg.stream(id).2 == 120,
                 speed: cfg.speed,
                 low_latency_rc: cfg.low_latency_rc,
                 cursor_overlay: cfg.cursor_overlay,
@@ -329,7 +330,7 @@ fn link_once(macs: &Macs, cmds: &Receiver<Command>, state: &Shared, notify: &imp
             Some(h) => {
                 viewers.insert(id, (token, h));
                 pending.insert(id, Instant::now());
-                let settings = settings_json(cfg);
+                let settings = settings_json(cfg, id);
                 send(json!({"type": "add", "display": {"id": id, "width": d.width & !1, "height": d.height & !1, "port": port}, "settings": settings}));
             }
             None => balloon(state, notify, "ScreenBridge", &format!("Couldn't open display {} (UDP port {port} is in use).", id + 1)),

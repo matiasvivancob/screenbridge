@@ -42,6 +42,10 @@ pub struct DisplayCfg {
     pub fullscreen: bool,
     /// Turn this display on whenever the link to the Mac comes up.
     pub auto_on: bool,
+    /// Stream settings for this display only; None uses the global one.
+    pub fps: Option<u32>,
+    pub mbps: Option<u32>,
+    pub codec: Option<Codec>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -104,7 +108,7 @@ impl Default for Config {
             // One virtual display per PC monitor, at that monitor's resolution.
             displays: monitors()
                 .into_iter()
-                .map(|m| DisplayCfg { enabled: true, width: m.width(), height: m.height(), monitor: m.device, fullscreen: true, auto_on: false })
+                .map(|m| DisplayCfg { enabled: true, width: m.width(), height: m.height(), monitor: m.device, fullscreen: true, auto_on: false, fps: None, mbps: None, codec: None })
                 .collect(),
             codec: Codec::H264,
             mbps: 30,
@@ -118,7 +122,7 @@ impl Default for Config {
 
 impl Default for DisplayCfg {
     fn default() -> Self {
-        DisplayCfg { enabled: true, width: 1920, height: 1080, monitor: String::new(), fullscreen: true, auto_on: false }
+        DisplayCfg { enabled: true, width: 1920, height: 1080, monitor: String::new(), fullscreen: true, auto_on: false, fps: None, mbps: None, codec: None }
     }
 }
 
@@ -165,6 +169,12 @@ impl Config {
                 c
             }
         }
+    }
+
+    /// (codec, Mbps, fps) for a display: its own setting, else the global one.
+    pub fn stream(&self, id: usize) -> (Codec, u32, u32) {
+        let d = self.displays.get(id);
+        (d.and_then(|d| d.codec).unwrap_or(self.codec), d.and_then(|d| d.mbps).unwrap_or(self.mbps), d.and_then(|d| d.fps).unwrap_or(self.fps))
     }
 
     pub fn save(&self) -> std::io::Result<()> {

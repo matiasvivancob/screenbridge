@@ -374,6 +374,9 @@ impl eframe::App for Settings {
                         monitor: monitor.device.clone(),
                         fullscreen: true,
                         auto_on: false,
+                        fps: None,
+                        mbps: None,
+                        codec: None,
                     });
                 }
 
@@ -411,6 +414,38 @@ impl eframe::App for Settings {
                             "120 frames per second gives smoother motion with more encoding work.",
                         );
                 });
+                ui.label("Per display (blank = the settings above)");
+                for (index, display) in self.config.displays.iter_mut().enumerate() {
+                    ui.horizontal(|ui| {
+                        ui.label(format!("Display {}", index + 1));
+                        egui::ComboBox::from_id_salt(("fps", index))
+                            .width(60.0)
+                            .selected_text(display.fps.map_or("fps".into(), |f| format!("{f} fps")))
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut display.fps, None, "default");
+                                ui.selectable_value(&mut display.fps, Some(60), "60 fps");
+                                ui.selectable_value(&mut display.fps, Some(120), "120 fps");
+                            });
+                        egui::ComboBox::from_id_salt(("codec", index))
+                            .width(70.0)
+                            .selected_text(display.codec.map_or("codec", |c| c.label()))
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut display.codec, None, "default");
+                                for c in [Codec::H264, Codec::Hevc, Codec::Av1, Codec::Vp9] {
+                                    ui.selectable_value(&mut display.codec, Some(c), c.label());
+                                }
+                            });
+                        let mut own = display.mbps.is_some();
+                        if ui.checkbox(&mut own, "").changed() {
+                            display.mbps = own.then_some(self.config.mbps);
+                        }
+                        if let Some(m) = display.mbps.as_mut() {
+                            ui.add(egui::DragValue::new(m).range(5..=100).suffix(" Mbps"));
+                        } else {
+                            ui.label("Mbps");
+                        }
+                    });
+                }
                 ui.checkbox(&mut self.config.speed, "Prioritize encoding speed")
                     .on_hover_text(
                         "Favor faster encoding over compression efficiency and image quality.",

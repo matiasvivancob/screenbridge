@@ -64,6 +64,7 @@ struct State {
     minimized: Cell<bool>,
     saved: Cell<(isize, RECT)>,
     s: RefCell<Settings>,
+    display: usize,
     cmd: mpsc::Sender<Vec<u8>>,
     size: Arc<AtomicU64>, // client size w << 32 | h, read by the render thread
 }
@@ -136,6 +137,7 @@ fn window_thread(spec: Spec, sock: UdpSocket, closed: mpsc::Sender<usize>, creat
             minimized: Cell::new(false),
             saved: Cell::new((0, RECT::default())),
             s: RefCell::new(spec.settings.clone()),
+            display: spec.display,
             cmd: cmd_tx,
             size: size.clone(),
         }));
@@ -507,6 +509,13 @@ fn receive(sock: UdpSocket, hwnd: isize, title: String, size: Arc<AtomicU64>, cm
             if std::env::var_os("SB_VERBOSE").is_some() {
                 println!("{title}: {status}");
             }
+            // Benchmark: with a bench.txt in the settings folder, keep every statistics line.
+            if frames > 0 && crate::config::dir().join("bench.txt").exists() {
+                use std::io::Write;
+                if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(crate::config::dir().join("bench.csv")) {
+                    let _ = writeln!(f, "{title}|{status}");
+                }
+            }
             set_title(&status);
             (frames, bytes, dec_time, present_time, lost, stat_t) = (0, 0, Duration::ZERO, Duration::ZERO, 0, Instant::now());
         }
@@ -601,18 +610,18 @@ unsafe fn show_menu(hwnd: HWND, st: &State) {
         }
         101..=199 => {
             st.s.borrow_mut().mbps = id - 100;
-            remember(|c| c.mbps = id - 100);
+            remember(|c| if let Some(d) = c.displays.get_mut(st.display) { d.mbps = Some(id - 100) });
             Some(format!("B{}", id - 100))
         }
         201..=204 => {
             let codec = crate::config::Codec::from_id((id - 201) as u8);
             st.s.borrow_mut().codec = codec;
-            remember(|c| c.codec = codec);
+            remember(|c| if let Some(d) = c.displays.get_mut(st.display) { d.codec = Some(codec) });
             Some(codec.wire().into())
         }
         301 | 302 => {
             st.s.borrow_mut().fps120 = id == 302;
-            remember(|c| c.fps = if id == 302 { 120 } else { 60 });
+            remember(|c| if let Some(d) = c.displays.get_mut(st.display) { d.fps = Some(if id == 302 { 120 } else { 60 }) });
             Some(if id == 302 { "F120" } else { "F60" }.into())
         }
         401 | 402 => {
@@ -637,7 +646,7 @@ unsafe fn show_menu(hwnd: HWND, st: &State) {
     }
 }
 
-/// Menu choices become the defaults for the next connection.
+/// Menu choices become the defaults for the next connection (bitrate, codec and frame rate: for this display only).
 fn remember(f: impl FnOnce(&mut crate::config::Config)) {
     let mut c = crate::config::Config::load();
     f(&mut c);
