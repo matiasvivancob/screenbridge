@@ -119,6 +119,8 @@ final class KVM {
         return s
     }
 
+    private let pacer = MovePacer()
+
     private func read(_ c: Int32) {
         var line = [UInt8]()
         var buf = [UInt8](repeating: 0, count: 65536)
@@ -127,12 +129,9 @@ final class KVM {
             if n <= 0 { return }
             lock.withLock { lastRx = Date() }
             line.append(contentsOf: buf[0..<n])
-            // Consecutive moves from one read become a single report.
+            // Moves are queued and handed out evenly by the pacer, so network clumping doesn't reach the pointer.
+            func flush() { pacer.drain() }
             var mx = 0, my = 0
-            func flush() {
-                if mx != 0 || my != 0 { HID.shared.send("m \(mx) \(my)") }
-                mx = 0; my = 0
-            }
             var start = 0
             while let nl = line[start...].firstIndex(of: 10) {
                 let cmd = String(decoding: line[start..<nl], as: UTF8.self)
@@ -145,17 +144,19 @@ final class KVM {
                         let p = cmd.split(separator: " ")
                         if p.count == 3, let x = Int(p[1]), let y = Int(p[2]), abs(x) <= 10000, abs(y) <= 10000 { mx += x; my += y }
                     } else {
+                        if mx != 0 || my != 0 { pacer.add(mx, my); mx = 0; my = 0 }
                         flush()
                         HID.shared.send(cmd)  // the helper validates
                     }
                 case "h":
                     write("h")
                 default:
+                    if mx != 0 || my != 0 { pacer.add(mx, my); mx = 0; my = 0 }
                     flush()
                     DispatchQueue.main.async { self.handle(cmd) }
                 }
             }
-            flush()
+            if mx != 0 || my != 0 { pacer.add(mx, my) }
             line.removeFirst(start)
             if line.count > 11_000_100 { return }  // clipboard lines are capped well below this
         }
@@ -200,7 +201,7 @@ final class KVM {
     private func handle(_ cmd: String) {
         let parts = cmd.split(separator: " ", maxSplits: 1).map(String.init)
         let arg = parts.count > 1 ? parts[1] : ""
-        if parts[0] != "h" && parts[0] != "m" { log("kvm: rx \(cmd.prefix(60)) onMac=\(onMac)") }
+        if !["h", "m", "t"].contains(parts[0]) { log("kvm: rx \(cmd.prefix(60)) onMac=\(onMac)") }
         switch parts[0] {
         case "e":
             // e f [display x y]: crossed at fraction f of the edge, or (computer-switch hotkey) landed on the PC's
@@ -320,5 +321,45 @@ final class KVM {
             write(String(format: "x %.4f", g))
             end("returned to PC")
         }
+    }
+}
+
+
+/// Spreads incoming pointer deltas over the next few milliseconds instead of posting them as they land.
+final class MovePacer {
+    private let q = DispatchQueue(label: "pacer", qos: .userInteractive)
+    private var x = 0, y = 0, ticks = 0
+    private lazy var timer: DispatchSourceTimer = {
+        let t = DispatchSource.makeTimerSource(queue: q)
+        t.schedule(deadline: .now(), repeating: .milliseconds(2), leeway: .microseconds(200))
+        t.setEventHandler { [self] in tick() }
+        return t
+    }()
+    private var running = false
+
+    func add(_ dx: Int, _ dy: Int) {
+        q.async { [self] in
+            x += dx; y += dy; ticks = 3
+            if !running { running = true; timer.resume() }
+        }
+    }
+
+    /// Sends everything queued now (before a button or key, so order is kept).
+    func drain() {
+        q.sync {
+            if x != 0 || y != 0 { HID.shared.send("m \(x) \(y)") }
+            x = 0; y = 0; ticks = 0
+        }
+    }
+
+    private func tick() {
+        guard ticks > 0 else {
+            if x == 0 && y == 0 { running = false; timer.suspend() }
+            return
+        }
+        let dx = x / ticks, dy = y / ticks
+        ticks -= 1
+        if dx != 0 || dy != 0 { HID.shared.send("m \(dx) \(dy)"); x -= dx; y -= dy }
+        if ticks == 0 && (x != 0 || y != 0) { HID.shared.send("m \(x) \(y)"); x = 0; y = 0 }
     }
 }
