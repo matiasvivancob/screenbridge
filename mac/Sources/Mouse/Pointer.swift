@@ -56,6 +56,9 @@ final class Pointer {
             DispatchQueue.main.asyncAfter(deadline: .now() + 2) { self?.applyAll() }
         }
         applyAll()
+        // macOS resets a service's settings at times nothing notifies us about (the virtual pointer went back to its
+        // default curve), so keep checking; apply() only writes what has drifted.
+        Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in self?.applyAll() }
     }
 
     private static func key(_ d: IOHIDDevice) -> Int {
@@ -72,7 +75,9 @@ final class Pointer {
     }
 
     private func apply(_ p: Profile, _ s: IOHIDServiceClient) {
-        func set(_ k: String, _ v: Int) { IOHIDServiceClientSetProperty(s, k as CFString, v as CFNumber) }
+        func set(_ k: String, _ v: Int) {
+            if IOHIDServiceClientCopyProperty(s, k as CFString) as? Int != v { IOHIDServiceClientSetProperty(s, k as CFString, v as CFNumber) }
+        }
         let fixed = { (v: Double) in Int(v * 65536) }
         let type = IOHIDServiceClientCopyProperty(s, "HIDPointerAccelerationType" as CFString) as? String ?? "HIDMouseAcceleration"
         let hasLinear = IOHIDServiceClientCopyProperty(s, "HIDUseLinearScalingMouseAcceleration" as CFString) != nil

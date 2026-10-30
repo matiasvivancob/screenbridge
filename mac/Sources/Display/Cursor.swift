@@ -102,7 +102,8 @@ final class CursorFeed: @unchecked Sendable {
 
     private func tick() {
         guard let location = CGEvent(source: nil)?.location else { return }
-        let visible = visibility.map { $0() != 0 } ?? true
+        // macOS hides the pointer while typing; on the PC that just looks like it vanished, so it always shows.
+        let visible = true
         shapeLock.lock()
         let shape = shapeID
         shapeLock.unlock()

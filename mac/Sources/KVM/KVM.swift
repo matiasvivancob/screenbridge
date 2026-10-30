@@ -200,6 +200,7 @@ final class KVM {
     private func handle(_ cmd: String) {
         let parts = cmd.split(separator: " ", maxSplits: 1).map(String.init)
         let arg = parts.count > 1 ? parts[1] : ""
+        if parts[0] != "h" && parts[0] != "m" { log("kvm: rx \(cmd.prefix(60)) onMac=\(onMac)") }
         switch parts[0] {
         case "e":
             // e f [display x y]: crossed at fraction f of the edge, or (computer-switch hotkey) landed on the PC's
@@ -209,6 +210,7 @@ final class KVM {
             onMac = true
             push = 0
             HID.shared.send("r")
+            if p.count == 4 { log("kvm: hotkey landing display \(Int(p[1])) -> \(String(describing: displayFor?(Int(p[1]))))") }
             if p.count == 4, let id = displayFor?(Int(p[1])) {
                 let b = CGDisplayBounds(id)
                 warp(to: CGPoint(x: b.minX + b.width * min(max(p[2], 0), 0.999), y: b.minY + b.height * min(max(p[3], 0), 0.999)))

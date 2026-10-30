@@ -4,6 +4,7 @@
 
 import AppKit
 import Foundation
+import IOKit.pwr_mgt
 
 let controlPort: UInt16 = 47800
 let discoveryPort: UInt16 = 47801
@@ -153,12 +154,29 @@ final class Agent {
         if let old = session, old !== s { old.end(reason: "Another PC connected", tellPC: false) }
         session = s
         updateCursorWatcher()
+        updateAwake()
+    }
+
+    private var awake: [IOPMAssertionID] = []
+    /// Keeps the Mac awake (even with the lid closed, on power) while a PC is linked; otherwise the stream goes black.
+    private func updateAwake() {
+        if session != nil, awake.isEmpty {
+            for type in [kIOPMAssertPreventUserIdleSystemSleep, "PreventSystemSleep"] {
+                var id = IOPMAssertionID(0)
+                if IOPMAssertionCreateWithName(type as CFString, IOPMAssertionLevel(kIOPMAssertionLevelOn), "ScreenBridge: a PC is linked" as CFString, &id) == kIOReturnSuccess { awake.append(id) }
+            }
+            log("awake: holding \(awake.count) power assertions")
+        } else if session == nil, !awake.isEmpty {
+            awake.forEach { IOPMAssertionRelease($0) }
+            awake = []
+        }
     }
 
     fileprivate func ended(_ s: Session, reason: String) {
         if session === s {
             session = nil
             updateCursorWatcher()
+            updateAwake()
             onStatus?(reason, false)
         }
     }

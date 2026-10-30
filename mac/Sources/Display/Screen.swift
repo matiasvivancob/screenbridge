@@ -12,7 +12,20 @@ import VideoToolbox
 let HDR = 9
 let CHUNK = 1200
 
-func log(_ s: String) { NSLog("%@", s) }
+private let logFile = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/ScreenBridge.log")
+private let logQueue = DispatchQueue(label: "log")
+/// NSLog plus a file (~/Library/Logs/ScreenBridge.log) that survives restarts.
+func log(_ s: String) {
+    NSLog("%@", s)
+    logQueue.async {
+        let line = "\(Date().formatted(.iso8601)) \(s)\n"
+        if let h = try? FileHandle(forWritingTo: logFile) {
+            _ = try? h.seekToEnd(); try? h.write(contentsOf: Data(line.utf8)); try? h.close()
+        } else {
+            try? Data(line.utf8).write(to: logFile)
+        }
+    }
+}
 
 /// UDP socket "connected" to one viewer port on the PC.
 final class Link {
