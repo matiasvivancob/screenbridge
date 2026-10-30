@@ -699,6 +699,13 @@ fn leave(h: &mut Hooks, tell_mac: bool) {
         return;
     }
     if tell_mac {
+        // Release what the Mac still has down first, so a modifier can't stay stuck there.
+        for &u in &h.down {
+            post(if u & 0x10000 != 0 { format!("C {} 0", u & 0xFFFF) } else { format!("k {u} 0") });
+        }
+        for &b in &h.buttons {
+            post(format!("b {b} 0"));
+        }
         post("l".into());
     }
     REMOTE.store(false, SeqCst);

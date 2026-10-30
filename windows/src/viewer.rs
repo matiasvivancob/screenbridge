@@ -525,12 +525,14 @@ fn receive(sock: UdpSocket, hwnd: isize, title: String, size: Arc<AtomicU64>, cm
 unsafe fn set_fullscreen(hwnd: HWND, st: &State, on: bool) {
     unsafe {
         // The flag is set first: the Win32 calls below re-enter wndproc and may read it.
-        st.fullscreen.set(on);
+        let was = st.fullscreen.replace(on);
         if on {
             let mut rect = RECT::default();
             _ = GetWindowRect(hwnd, &mut rect);
             let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
-            st.saved.set((style, rect));
+            if !was {
+                st.saved.set((style, rect));
+            }
             let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
             _ = GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut mi);
             let m = mi.rcMonitor;
@@ -683,9 +685,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             m if m == WM_APP + 10 => {
                 if wp.0 != 0 {
                     _ = ShowWindow(hwnd, SW_RESTORE);
-                    if !st.fullscreen.get() {
-                        set_fullscreen(hwnd, st, true);
-                    }
+                    set_fullscreen(hwnd, st, true); // always: the flag can say fullscreen while the window isn't
                     // Above whatever app is in front, once: topmost then back to normal leaves it on top of the normal band.
                     let f = SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOACTIVATE;
                     _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, f);
