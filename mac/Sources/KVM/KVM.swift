@@ -6,11 +6,13 @@
 //   PC -> Mac  m dx dy | b n 0|1 | w v h | k usage 0|1 | C usage 0|1 | r   input (only during a session)
 //              e <f>   session start, PC cursor crossed at fraction f of the linked Mac edge
 //              l       PC took input back      h   heartbeat (echoed); 1 s without data ends the session
+//              E <f>   iPad trip: PC pushed the bottom of its main screen at fraction f; the pointer is carried
+//                      through the Mac to the iPad and returns to the PC (X) when Universal Control hands it back
 //              c <edge> <a> <b> <clip>   PC-facing Mac edge, linked range [a,b] of it, clipboard on/off
 //              La id,x,y;...             move Mac displays (main stays at its origin)
 //              t <base64>                clipboard: UTF-8 text, PNG, or a KVMFILES container
 //   Mac -> PC  x <f>   cursor pushed through the linked edge at f: return to the PC
-//              l       session ended       h   heartbeat echo
+//              l       session ended       h   heartbeat echo      X   the iPad trip ended (or failed)
 //              g x,y,w,h,id;...          Mac displays (points), on connect and on change
 //              Li id edge f              where the iPad is (learned when Universal Control takes over)
 //              t <base64>                clipboard
@@ -46,6 +48,8 @@ final class KVM {
     private var push = 0.0
     private var ucToken: Int32 = 0
     private var ucRemote = false
+    private var trip = false
+    private var tripTimer: Timer?
     private var tap: CFMachPort?
     private let clipboard = Clipboard()
 
@@ -220,6 +224,8 @@ final class KVM {
             }
             log("kvm: session start at \(f)")
             onChange?()
+        case "E":
+            startTrip(Double(arg))
         case "l":
             end("PC took input back")
         case "c":
@@ -239,9 +245,66 @@ final class KVM {
         }
     }
 
+    /// Half the iPad's width as seen along the Mac edge it hangs off: where on that edge the PC's fraction can land.
+    private static let tripSpan = 350.0
+
+    /// Puts the pointer on the Mac edge the iPad hangs off, at the PC's left-to-right position, and keeps pushing out
+    /// through it until Universal Control takes over (or gives up and hands the pointer back to the PC).
+    private func startTrip(_ f: Double?) {
+        guard let f, (0...1).contains(f), !onMac else { return }
+        guard var i = UserDefaults.standard.dictionary(forKey: "kvm.ipad"), let id = i["id"] as? Int,
+              let edge = i["edge"] as? String, let at = i["f"] as? Double else {
+            log("kvm: iPad trip without a known iPad")
+            write("X")
+            return
+        }
+        // Virtual display ids change whenever ScreenBridge restarts: fall back to the main display.
+        let shown = Layout.displays()
+        guard let d = shown.first(where: { Int($0.id) == id }) ?? shown.first(where: { $0.id == CGMainDisplayID() }) else { return write("X") }
+        let b = d.bounds
+        if Int(d.id) != id {
+            i["id"] = Int(d.id)
+            UserDefaults.standard.set(i, forKey: "kvm.ipad")
+            sendIpad()
+        }
+        let horizontal = edge == "top" || edge == "bottom"
+        let along = (horizontal ? b.minX + at * b.width : b.minY + at * b.height) + (f - 0.5) * 2 * KVM.tripSpan
+        let p: CGPoint
+        let (dx, dy): (Int, Int)
+        switch edge {
+        case "top": p = CGPoint(x: min(max(along, b.minX + 1), b.maxX - 2), y: b.minY + 1); (dx, dy) = (0, -6)
+        case "bottom": p = CGPoint(x: min(max(along, b.minX + 1), b.maxX - 2), y: b.maxY - 2); (dx, dy) = (0, 6)
+        case "left": p = CGPoint(x: b.minX + 1, y: min(max(along, b.minY + 1), b.maxY - 2)); (dx, dy) = (-6, 0)
+        default: p = CGPoint(x: b.maxX - 2, y: min(max(along, b.minY + 1), b.maxY - 2)); (dx, dy) = (6, 0)
+        }
+        onMac = true
+        trip = true
+        push = 0
+        HID.shared.send("r")
+        warp(to: p)
+        log("kvm: iPad trip at \(f) -> \(Int(p.x)),\(Int(p.y)) \(edge)")
+        onChange?()
+        var ticks = 0
+        tripTimer = Timer.scheduledTimer(withTimeInterval: 0.01, repeats: true) { [weak self] t in
+            guard let self else { return t.invalidate() }
+            ticks += 1
+            if self.ucRemote { return t.invalidate() }
+            if ticks > 150 {
+                t.invalidate()
+                log("kvm: iPad trip: Universal Control didn't take over")
+                self.write("X")
+                self.end("no iPad")
+                return
+            }
+            HID.shared.send("m \(dx) \(dy)")
+        }
+    }
+
     private func end(_ why: String) {
         guard onMac else { return }
         onMac = false
+        trip = false
+        tripTimer?.invalidate()
         HID.shared.send("r")
         log("kvm: session end: \(why)")
         onChange?()
@@ -270,7 +333,10 @@ final class KVM {
         guard remote != ucRemote else { return }
         ucRemote = remote
         // The pointer just went to the iPad: the Mac cursor is sitting on the edge it left through.
-        if remote, let (id, edge, f) = Layout.edgeUnderCursor() {
+        if !remote && trip {
+            write("X")
+            end("back from the iPad")
+        } else if remote, !trip, let (id, edge, f) = Layout.edgeUnderCursor() {
             UserDefaults.standard.set(["id": Int(id), "edge": edge, "f": f], forKey: "kvm.ipad")
             sendIpad()
         }
@@ -304,7 +370,7 @@ final class KVM {
 
     // Pushing the linked edge for a few points (no buttons held) sends the cursor back.
     private func moved(_ e: CGEvent) {
-        guard onMac, !ucRemote else { return }
+        guard onMac, !ucRemote, !trip else { return }
         let p = e.location, d = Layout.desktop()
         let dx = e.getDoubleValueField(.mouseEventDeltaX), dy = e.getDoubleValueField(.mouseEventDeltaY)
         var amount = 0.0, g = 0.0
