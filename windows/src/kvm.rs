@@ -6,7 +6,9 @@
 //! fraction x, y of the Mac screen shown by that ScreenBridge display) | l (back to the PC) | h (heartbeat) |
 //! c <macEdge> <a> <b> <clip> (layout) | t <base64> (clipboard) | La id,x,y;... (new Mac display origins).
 //! From the daemon: l | x f (Mac pushed back at f) | g x,y,w,h,id;... (Mac screens) | t <base64> (Mac clipboard) |
-//! Li <displayId> <edge> <f> (where the iPad sits, learned from a Universal Control crossing).
+//! Li <displayId> <edge> <f> (where the iPad sits, learned from a Universal Control crossing) | X (the iPad trip ended:
+//! cursor back where it left). The PC sends E f (pushed through the bottom of the main screen at fraction f: the Mac
+//! carries the pointer through its own screen to the iPad).
 //! KvmBridge's Synergy helper mode is not ported.
 //!
 //! Threads: hooks (LL mouse/keyboard hooks and their message loop), reader (connection), sender (ordered writes),
@@ -298,6 +300,8 @@ pub struct Link {
     mac_len: f64,
     pub ok: bool,
     mons: Vec<Rect>,
+    /// The primary monitor: its bottom edge jumps to the iPad.
+    main: Rect,
     /// Where the PC cursor waits while the Mac has the input: the middle of the primary monitor.
     park: (i32, i32),
 }
@@ -338,6 +342,7 @@ pub fn build(cfg: &KvmCfg, geo: &str, monitors: &[Monitor]) -> Link {
         mac_len,
         ok,
         mons,
+        main,
         park: (main.x + main.w / 2, main.y + main.h / 2),
     }
 }
@@ -369,6 +374,7 @@ static PARK_Y: AtomicI32 = AtomicI32::new(0);
 const WM_LEAVE: u32 = WM_APP + 1;
 const WM_RETURN: u32 = WM_APP + 2;
 const WM_REHOOK: u32 = WM_APP + 3;
+const WM_BACK: u32 = WM_APP + 4;
 // Clipboard window: payloads waiting in CLIP_IN.
 const WM_CLIP_IN: u32 = WM_APP + 1;
 
@@ -638,6 +644,10 @@ struct Hooks {
     hot: bool,
     /// Where the PC cursor was when the hotkey switched to the Mac.
     back_to: Option<POINT>,
+    /// Cursor events on the last row of the main screen: how many, since when, and the latest (ms).
+    push_n: u32,
+    push_t0: u64,
+    push_last: u64,
 }
 
 thread_local! {
@@ -662,6 +672,26 @@ fn at_edge(l: &Link, p: POINT) -> Option<i32> {
         _ => p.y >= r.bottom() - 1 && !on_screen(l, p.x, r.bottom()),
     };
     at.then_some(pos)
+}
+
+/// Pushing the bottom of the main screen: the fraction along it once the cursor has stayed on the last row, still
+/// moving, long enough that it isn't a fling to the taskbar.
+fn ipad_push(h: &mut Hooks, l: &Link, p: POINT) -> Option<f64> {
+    let m = l.main;
+    let at = m.w > 0 && p.y >= m.bottom() - 1 && p.x >= m.x && p.x < m.right() && !on_screen(l, p.x, m.bottom());
+    let now = now_ms();
+    if !at || now.saturating_sub(h.push_last) > 250 {
+        h.push_n = 0;
+    }
+    if !at {
+        return None;
+    }
+    if h.push_n == 0 {
+        h.push_t0 = now;
+    }
+    h.push_n += 1;
+    h.push_last = now;
+    (h.push_n >= 8 && now - h.push_t0 >= 150).then(|| (p.x - m.x) as f64 / m.w as f64)
 }
 
 fn buttons_down() -> bool {
@@ -739,6 +769,18 @@ unsafe extern "system" fn mouse_proc(n: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                     && !buttons_down()
                 {
                     enter_at(h, &l, pos);
+                    return LRESULT(1);
+                }
+                if msg == WM_MOUSEMOVE
+                    && enabled()
+                    && CONNECTED.load(SeqCst)
+                    && let Some(f) = ipad_push(h, &l, m.pt)
+                    && !buttons_down()
+                    && !STATE.lock().unwrap().ipad.is_empty()
+                {
+                    h.back_to = Some(POINT { x: m.pt.x, y: l.main.bottom() - 60 });
+                    h.push_n = 0;
+                    enter(h, format!("E {f:.4}"));
                     return LRESULT(1);
                 }
                 return next();
@@ -1015,6 +1057,12 @@ fn hook_thread(ready: SyncSender<()>) {
         match msg.message {
             WM_REHOOK => HOOKS.with_borrow_mut(hook),
             WM_LEAVE => HOOKS.with_borrow_mut(|h| leave(h, msg.wParam.0 != 0)),
+            WM_BACK if REMOTE.load(SeqCst) => HOOKS.with_borrow_mut(|h| {
+                leave(h, false);
+                if let Some(p) = h.back_to.take() {
+                    unsafe { _ = SetCursorPos(p.x, p.y) };
+                }
+            }),
             WM_RETURN if REMOTE.load(SeqCst) => {
                 HOOKS.with_borrow_mut(|h| leave(h, false));
                 place_at(msg.wParam.0 as f64 / 1e6);
@@ -1069,6 +1117,8 @@ fn on_line(line: &str) {
         crate::tray::restart(); // the Mac's "Restart ScreenBridge (Mac and PC)"
     } else if line == "l" {
         post_hook(WM_LEAVE, 0);
+    } else if line == "X" {
+        post_hook(WM_BACK, 0);
     } else if let Some(f) = line.strip_prefix("x ").and_then(|f| f.parse::<f64>().ok()).filter(|f| (0.0..=1.0).contains(f)) {
         post_hook(WM_RETURN, (f * 1e6) as usize);
     } else if let Some(g) = line.strip_prefix("g ") {
