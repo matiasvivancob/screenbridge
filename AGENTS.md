@@ -1,0 +1,70 @@
+# AGENTS.md — ScreenBridge
+
+Read this first, then `STATUS.md`, `TODO.md`, `IMPORTANTFILES.md`. Keep all five current: when you change behaviour, update the matching file in the same change.
+
+## What it is
+One native app per machine that extends the Mac's screens onto a Windows PC and shares one mouse/keyboard/clipboard between them, including onto an iPad via Universal Control.
+
+- **Mac:** Swift menu-bar app `ScreenBridge.app` (`mac/`), plus a root helper `screenbridge-hid` (C++, `mac/HIDHelper/`).
+- **PC:** Rust app `screenbridge.exe` (`windows/`): tray, settings, viewer, KVM hooks.
+- It replaces Synergy, Hammerspoon, LinearMouse, Mac Mouse Fix and KvmBridge.exe. Some are still installed (see `STATUS.md`).
+- Plan: `~/.claude/plans/golden-leaping-wave.md` (Mac-local, not in the repo). Phases 0-3 and most of 5 are done; 4 and 6 are open.
+
+## Branches (important)
+- Mac work is on `unified`. PC work is on `kvm-pc` (lives in the PC clone `D:\Github\screenbridge`). `main` is the old 0.2.0 release.
+- The two branches have not been merged. `windows/src/kvm.rs` exists only on `kvm-pc`.
+- Nothing is pushed. **Do not push** unless the owner asks.
+
+## Owner rules (non-negotiable)
+- Plain, jargon-free explanations. Terse. Minimum code that needs to exist.
+- **Commit only when the owner agrees.** Commit messages end with `Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>` (use the attribution of whichever agent you are).
+- **Ask before any uninstall** (Synergy, Hammerspoon, LinearMouse, Mac Mouse Fix, Karabiner). Quitting an app is not uninstalling; still ask for Synergy.
+- Never log clipboard contents.
+- The owner will not test lock/sleep, so don't plan verification that needs it.
+- Don't touch system services (`launchctl`, `sudo`) without asking. The owner runs those.
+
+## Architecture in 10 lines
+- Video: Mac creates virtual displays (private `CGVirtualDisplay`), captures with ScreenCaptureKit, encodes (VideoToolbox H.264/HEVC; software AV1/VP9), sends to the PC viewer. Capture only delivers frames when the screen changes.
+- Control: TCP **47812**, line protocol, PC connects to the Mac. Spec in the header of `mac/Sources/KVM/KVM.swift` (the source of truth; `docs/PROTOCOL.md` covers the video link and is older).
+- The PC decides when to cross: it hooks mouse/keyboard (low-level hooks), sends `e <f>` at the edge, parks its own cursor and streams deltas. The Mac replays them through the root helper so macOS (and Universal Control) sees real HID.
+- Helper: unix socket `/var/run/screenbridge-hid.sock`, registered via `SMAppService.daemon` (label `com.matiasvivancob.screenbridge.hid`). Uses the Karabiner DriverKit VirtualHIDDevice driver (1.8.0), which must stay installed.
+- iPad: Universal Control state is read from notify key `user.uid.<uid>.com.apple.universalcontrol.inputstate` (bit 2 = pointer is on the remote device). The Mac learns the iPad's edge from the cursor position at that moment and stores it in UserDefaults `kvm.ipad`.
+- iPad trip (PC bottom edge → iPad): PC sends `E f`, Mac warps to the iPad edge and pushes until Universal Control takes over; `X` tells the PC it ended.
+- Virtual display ids change on every ScreenBridge restart. Never trust a saved display id.
+
+## Environment
+- Mac `192.168.1.104`. PC `192.168.1.97`. Both LAN.
+- Reach the PC: `ssh matias-pc` resolves to a Tailscale IP that times out. Use the LAN override:
+  ```
+  O=(-o HostName=192.168.1.97 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR)
+  ssh "${O[@]}" matias-pc "<cmd>" 2>&1 | grep -vi "quantum\|vulnerable\|upgraded"
+  ```
+- PC shell is `cmd`; output is cp850/Spanish. `timeout` fails over ssh: delay with `ping -n 4 127.0.0.1 >nul`.
+- The PC can be asleep/unreachable; check before assuming a bug.
+
+## Build, deploy, logs
+- **Mac build:** `sh mac/build.sh`. Install and restart:
+  ```
+  pkill -x ScreenBridge; sleep 1; rm -rf /Applications/ScreenBridge.app && ditto mac/build/ScreenBridge.app /Applications/ScreenBridge.app && open /Applications/ScreenBridge.app
+  ```
+- **PC build** (on the PC, via ssh):
+  ```
+  cd /d D:\Github\screenbridge\windows && set CARGO_TARGET_DIR=D:\Github\screenbridge\windows\target-next&& set RUSTC=C:\Users\Matia\.rustup\toolchains\stable-x86_64-pc-windows-msvc\bin\rustc.exe&& C:\Users\Matia\.rustup\toolchains\stable-x86_64-pc-windows-msvc\bin\cargo.exe build --release
+  ```
+- **PC deploy** (the running exe is locked, kill it first; this closes the Mac's viewer windows):
+  ```
+  taskkill /f /im screenbridge.exe & ping -n 4 127.0.0.1 >nul & copy /y D:\Github\screenbridge\windows\target-next\release\screenbridge.exe D:\Github\screenbridge\windows\target-dev\release\screenbridge.exe & schtasks /run /tn sbrun
+  ```
+  `sbrun` runs `windows\bench-run.cmd`/`.vbs`. Don't delete those.
+- **Mac log:** `~/Library/Logs/ScreenBridge.log`. The PC has no KVM log.
+- **Stats log:** create `%APPDATA%\screenbridge\bench.txt` on the PC and per-second stats append to `bench.csv` (fps, encode ms, lost packets per display). Delete `bench.txt` afterwards.
+- No automated tests exist. Verify by running the app. Typecheck/build after a series of changes.
+
+## Gotchas that already cost time
+- **Port 47812 clash:** the old LaunchDaemon `com.matias.vhid-bridge` (plist still in `/Library/LaunchDaemons`) holds the port if enabled. It is now `disabled`. If mouse/keyboard/iPad stop working while screens still stream, check `pgrep -fl vhid-bridge` first. The app retries silently (no log) when the bind fails.
+- Fast relaunches make macOS refuse virtual displays ("refused to create the virtual display"); a clean restart fixes it.
+- Synergy injects CGEvents without modifier flags and can fight for the mouse.
+- Killing the PC app closes the Mac viewer windows.
+
+## What a reviewer should do
+The owner wants an exhaustive bug hunt to stabilise this. Start from `STATUS.md` ("Known weak spots") and `TODO.md`. Prefer reproducing from logs over guessing. Report findings with file:line, a concrete failing scenario, and a suggested minimal fix. Don't refactor for style.

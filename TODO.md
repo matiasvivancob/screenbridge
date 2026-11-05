@@ -1,0 +1,35 @@
+# TODO.md
+
+Ordered roughly by value. Tick or delete items as they finish and mirror the result in `STATUS.md`.
+
+## Stabilise (the current goal: exhaustive bug hunt, e.g. by GPT)
+- [ ] Review `mac/Sources/KVM/KVM.swift` (431 lines): thread safety between the socket thread, main queue and timers; session/lease/heartbeat teardown; `startTrip`/`ucChanged`/`end` races; fd lifetime (`wq`, `fd`); partial-line handling in `read`.
+- [ ] Review PC `windows/src/kvm.rs` (branch `kvm-pc`): hook thread state (`HOOKS`, `REMOTE`, `CONNECTED`), park/delta logic, stuck keys/buttons on disconnect, `ipad_push`, reconnect.
+- [ ] Review `mac/HIDHelper/main.cpp`: who may connect to the socket (header says only the console user; verify how it is enforced), report splitting above 127, release-all on disconnect, behaviour when the Karabiner driver restarts.
+- [ ] Review `mac/Sources/Display/Screen.swift` + `Agent.swift`: virtual display create/destroy, encoder restarts, backpressure, `last` buffer and keyframe requests, hidden-screen handling.
+- [ ] Review `mac/Sources/Mouse/*` event taps: watchdog, re-enable, leaks, conflicts with Synergy/Hammerspoon if still running.
+- [ ] Clipboard (`KVM/Clipboard.swift`): size limits (8 MB), `KVMFILES` container parsing (malformed input), loops between machines, never log payloads.
+- [ ] Security pass: KVM TCP port accepts any connection from one IP; helper socket; anything that parses untrusted input.
+
+## Known issues to fix
+- [ ] Log a clear error when port 47812 can't be bound (names the owner if possible) instead of retrying silently. (`KVM.serve`)
+- [ ] Confirm the old daemon stays off after a reboot.
+- [ ] Perceived stutter: add PC-side measurement of frame inter-arrival and present-time jitter per display, then decide (pacing fix vs Mac CPU load vs VRR). Ask the owner whether pointer or content stutters, during drag/scroll or steady motion, which display.
+- [ ] iPad pointer feels slower after the PC-bottom-edge jump (owner accepts it; low priority). Idea: compare HID report rates between the two routes.
+- [ ] Stale `kvm.ipad` display id after restart: re-learn or key by edge+fraction only.
+- [ ] Reduce/dedupe log noise (announce failures, `-12900`).
+
+## Cleanup and docs
+- [ ] Update `docs/PROTOCOL.md`, `ARCHITECTURE.md`, `USAGE.md`, `TROUBLESHOOTING.md` for the unified KVM, the helper, the iPad trip (`E`/`X`) and the port clash.
+- [ ] Commit the five agent docs (needs owner OK).
+- [ ] Merge or reconcile `kvm-pc` and `unified`; decide what goes to `main`. Don't push without asking.
+- [ ] Update memory `screenbridge_app.md` (display settings and benchmarks, pacing, LAN ssh note, port clash, log paths, `bench.txt`, iPad trip protocol, display ids change on restart).
+- [ ] Remove untracked helper files on the PC (keep `bench-run.*` while `sbrun` uses them).
+
+## Plan phases still open
+- [ ] Phase 4: SwiftUI settings window (Displays, KVM, Mouse per device, Gestures, Clipboard) and merged menu bar.
+- [ ] Phase 6: retire Synergy, Hammerspoon, LinearMouse, Mac Mouse Fix, SteerMouse, KvmBridge.exe, Karabiner-Elements app (driver stays). **Ask before each uninstall.**
+
+## Ideas, not approved
+- Adaptive refresh / VRR for the viewer (shelved until jitter is measured).
+- Authentication/encryption for the KVM link.
