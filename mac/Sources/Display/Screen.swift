@@ -35,6 +35,7 @@ final class Link {
 
     init?(host: String, port: UInt16) {
         fd = socket(AF_INET, SOCK_DGRAM, 0)
+        Net.bind(fd)
         var size: Int32 = 4 << 20
         setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &size, socklen_t(MemoryLayout<Int32>.size))
         var one: Int32 = 1
@@ -159,11 +160,14 @@ final class Screen: NSObject, SCStreamOutput, SCStreamDelegate {
     // Only touched under sendLock:
     var frameID = UInt32.random(in: .min ... .max)
     var encodeMs: [Double] = []
+    var capMs: [Double] = []   // timing probe: compositor frame time -> our callback (guarded by capLock)
+    let capLock = NSLock()
     var statsSince = DispatchTime.now().uptimeNanoseconds
     let sendLock = NSLock()
 
     /// Must be called on the main thread (the display's dispatch queue).
-    init?(index: Int, w: Int, h: Int, link: Link, settings: EncoderSettings) {
+    /// `label`/`key` identify the PC monitor behind this display; macOS remembers its arrangement by them.
+    init?(index: Int, w: Int, h: Int, link: Link, settings: EncoderSettings, label: String? = nil, key: String? = nil) {
         self.index = index
         self.w = w
         self.h = h
@@ -171,14 +175,22 @@ final class Screen: NSObject, SCStreamOutput, SCStreamDelegate {
         q = DispatchQueue(label: "screen\(index)")
         let d = CGVirtualDisplayDescriptor()
         d.queue = DispatchQueue.main
-        d.name = "ScreenBridge \(index + 1)"
+        d.name = label.map { "\($0) (ScreenBridge)" } ?? "ScreenBridge \(index + 1)"
         d.maxPixelsWide = UInt32(w * 2) // room for Retina modes
         d.maxPixelsHigh = UInt32(h * 2)
         d.sizeInMillimeters = CGSize(width: Double(w) / 110 * 25.4, height: Double(h) / 110 * 25.4)
         // Sonoma+ needs a nonzero vendor and distinct serials; fixed values let macOS remember the arrangement.
         d.vendorID = 0x5342
-        d.productID = 0x1000 + UInt32(index)
-        d.serialNum = UInt32(index + 1)
+        if let key {
+            // FNV-1a of the monitor's stable key: the same PC monitor always gets the same serial, whatever slot it is in.
+            var h: UInt32 = 2166136261
+            for b in key.utf8 { h = (h ^ UInt32(b)) &* 16777619 }
+            d.productID = 0x1000
+            d.serialNum = h == 0 ? 1 : h
+        } else {
+            d.productID = 0x1000 + UInt32(index)
+            d.serialNum = UInt32(index + 1)
+        }
         guard let vd = CGVirtualDisplay(descriptor: d) else {
             log("display \(index + 1): macOS refused to create the virtual display")
             return nil
@@ -211,6 +223,8 @@ final class Screen: NSObject, SCStreamOutput, SCStreamDelegate {
     /// (Re)creates the encoder from `enc`. False if it couldn't be set up.
     @discardableResult
     func makeSession() -> Bool {
+        // Pref `enc.llrc` (bool) overrides the viewer's "L" message. Off = ~7 ms encode instead of ~9.5 ms (measured 2026-11-15).
+        if let o = UserDefaults.standard.object(forKey: "enc.llrc") as? Bool { enc.lowLatencyRC = o }
         if let s = session { VTCompressionSessionInvalidate(s) }
         session = nil
         // Destroyed on its own queue so an encode in flight finishes first (softQ never waits on q).
@@ -425,6 +439,11 @@ final class Screen: NSObject, SCStreamOutput, SCStreamDelegate {
               let raw = info[.status] as? Int, SCFrameStatus(rawValue: raw) == .complete,
               let pb = sb.imageBuffer else { return }
         last = pb
+        if let dt = info[.displayTime] as? UInt64 { // probe: how late does capture hand us the frame?
+            var tb = mach_timebase_info_data_t(); mach_timebase_info(&tb)
+            let lag = Double(Int64(bitPattern: mach_absolute_time() &- dt)) * Double(tb.numer) / Double(tb.denom) / 1e6
+            capLock.lock(); capMs.append(lag); capLock.unlock()
+        }
         if !hidden { encode(pb) }
     }
 
@@ -579,6 +598,11 @@ final class Screen: NSObject, SCStreamOutput, SCStreamDelegate {
             encodeMs.sort()
             let text = String(format: "Mac encode %.1f ms (max %.1f)", encodeMs[encodeMs.count / 2], encodeMs.last!)
             link.send([UInt8](repeating: 0, count: HDR) + [0x01] + Array(text.utf8))
+            capLock.lock(); var cap = capMs; capMs.removeAll(keepingCapacity: true); capLock.unlock()
+            cap.sort()
+            if let m = cap.count > 0 ? cap[cap.count / 2] : nil {
+                log(String(format: "timing display %d: capture lag %.1f ms (max %.1f) · encode %.1f ms · %d fps", index + 1, m, cap.last!, encodeMs[encodeMs.count / 2], cap.count))
+            }
             encodeMs.removeAll(keepingCapacity: true)
             statsSince = now
         }

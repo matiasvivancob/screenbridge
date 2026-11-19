@@ -119,6 +119,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         pcs.submenu = sub
         menu.addItem(pcs)
 
+        let net = NSMenuItem(title: "Network", action: nil, keyEquivalent: "")
+        let nsub = NSMenu()
+        let cur = Net.selected
+        let auto = NSMenuItem(title: "Automatic", action: #selector(pickNetwork(_:)), keyEquivalent: "")
+        auto.target = self
+        auto.representedObject = ""
+        auto.state = cur.isEmpty ? .on : .off
+        nsub.addItem(auto)
+        let ifs = Net.interfaces()
+        for i in ifs {
+            let m = NSMenuItem(title: "\(i.title) (\(i.bsd)) · \(i.ip)", action: #selector(pickNetwork(_:)), keyEquivalent: "")
+            m.target = self
+            m.representedObject = i.bsd
+            m.state = cur == i.bsd ? .on : .off
+            nsub.addItem(m)
+        }
+        if !cur.isEmpty, !ifs.contains(where: { $0.bsd == cur }) {
+            let m = NSMenuItem(title: "\(cur) (not connected)", action: nil, keyEquivalent: "")
+            m.isEnabled = false
+            m.state = .on
+            nsub.addItem(m)
+        }
+        net.submenu = nsub
+        menu.addItem(net)
+
         let login = NSMenuItem(title: "Open at Login", action: #selector(toggleLogin), keyEquivalent: "")
         login.target = self
         login.state = SMAppService.mainApp.status == .enabled ? .on : .off
@@ -133,6 +158,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc func stopSession() { agent.stop() }
+
+    /// Sockets are pinned when they are created, so the app restarts to apply the new interface; the PC reconnects by itself.
+    @objc func pickNetwork(_ sender: NSMenuItem) {
+        guard let n = sender.representedObject as? String, n != Net.selected else { return }
+        Net.selected = n
+        Self.relaunch()
+    }
 
     @objc func restartBoth() {
         kvm.write("R")

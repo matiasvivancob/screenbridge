@@ -62,7 +62,7 @@ One native app per machine that extends the Mac's screens onto a Windows PC and 
 
 ## Gotchas that already cost time
 - **Port 47812 clash:** the old LaunchDaemon `com.matias.vhid-bridge` (plist still in `/Library/LaunchDaemons`) holds the port if enabled. It is now `disabled`. If mouse/keyboard/iPad stop working while screens still stream, check `pgrep -fl vhid-bridge` first. The app retries silently (no log) when the bind fails.
-- Fast relaunches make macOS refuse virtual displays ("refused to create the virtual display"); a clean restart fixes it.
+- Fast relaunches make macOS refuse virtual displays ("refused to create the virtual display"); a clean restart fixes it. Also happens when the built-in screen is asleep (ghost displays linger): run `caffeinate -u -t 2`, then relaunch.
 - Synergy injects CGEvents without modifier flags and can fight for the mouse.
 - Killing the PC app closes the Mac viewer windows.
 

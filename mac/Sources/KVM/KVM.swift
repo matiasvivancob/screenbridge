@@ -23,7 +23,10 @@ import notify
 
 final class KVM {
     static let port: UInt16 = 47812
-    static let pushNeeded = 3.0
+    static let pushNeeded = 40.0   // raw pointer units pushed into the linked edge before the cursor returns to the PC
+    static let pushGrace = 0.6     // seconds after entering the Mac during which pushing is ignored
+    static let pushWindow = 0.25   // pushing must be continuous: a pause this long forgets it
+    static let lease = 3.0         // seconds without data from the PC before the Mac takes the input back
 
     struct Link { var edge = "top", a = 0.0, b = 0.53, clip = false }
 
@@ -46,6 +49,9 @@ final class KVM {
     // Main thread only.
     private var link = Link()
     private var push = 0.0
+    private var pushAt = Date.distantPast
+    private var enteredAt = Date.distantPast
+    private var tripEndedAt = Date.distantPast
     private var ucToken: Int32 = 0
     private var ucRemote = false
     private var trip = false
@@ -59,7 +65,11 @@ final class KVM {
 
     var onPC: Bool { onMac }
 
+    private var activity: NSObjectProtocol?
+
     func start() {
+        // Keeps macOS from napping the app's timers and threads while input is streaming.
+        activity = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .latencyCritical], reason: "KVM input")
         Thread.detachNewThread { [weak self] in self?.serve() }
         Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak self] _ in self?.checkLease() }
         NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
@@ -84,7 +94,7 @@ final class KVM {
         var lfd: Int32 = -1
         while lfd < 0 {
             lfd = listenSocket()
-            if lfd < 0 { sleep(5) }  // the old vhid-bridge daemon may still hold the port
+            if lfd < 0 { log("kvm: can't bind port \(KVM.port) (errno \(errno)); retrying"); sleep(5) }  // the old vhid-bridge daemon may still hold the port
         }
         log("kvm: listening on \(KVM.port)")
         while true {
@@ -100,11 +110,19 @@ final class KVM {
             var one: Int32 = 1
             setsockopt(c, IPPROTO_TCP, TCP_NODELAY, &one, socklen_t(MemoryLayout<Int32>.size))
             setsockopt(c, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
-            wq.sync { if fd >= 0 { close(fd) }; fd = c }
+            var tv = timeval(tv_sec: 2, tv_usec: 0)  // a stuck write must fail, not freeze every later reply
+            setsockopt(c, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+            setsockopt(c, SOL_SOCKET, SO_KEEPALIVE, &one, socklen_t(MemoryLayout<Int32>.size))
+            var idle: Int32 = 10
+            setsockopt(c, IPPROTO_TCP, TCP_KEEPALIVE, &idle, socklen_t(MemoryLayout<Int32>.size))
+            // a new connection replaces the old one; closing the old fd ends its reader
+            wq.sync { if fd >= 0 { shutdown(fd, SHUT_RDWR); close(fd) }; fd = c }
             DispatchQueue.main.async { self.didConnect() }
-            read(c)
-            wq.sync { if fd == c { close(fd); fd = -1 } }
-            DispatchQueue.main.async { if self.fd < 0 { self.didDisconnect() } }
+            Thread.detachNewThread { [self] in
+                read(c)
+                wq.sync { if fd == c { close(fd); fd = -1 } }
+                DispatchQueue.main.async { if self.fd < 0 { self.didDisconnect() } }
+            }
         }
     }
 
@@ -112,6 +130,7 @@ final class KVM {
         let s = socket(AF_INET, SOCK_STREAM, 0)
         var one: Int32 = 1
         setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, socklen_t(MemoryLayout<Int32>.size))
+        Net.bind(s)
         var a = sockaddr_in()
         a.sin_family = sa_family_t(AF_INET)
         a.sin_port = KVM.port.bigEndian
@@ -214,6 +233,7 @@ final class KVM {
             guard let f = p.first, (0...1).contains(f), !onMac else { return }
             onMac = true
             push = 0
+            enteredAt = Date()
             HID.shared.send("r")
             if p.count == 4 { log("kvm: hotkey landing display \(Int(p[1])) -> \(String(describing: displayFor?(Int(p[1]))))") }
             if p.count == 4, let id = displayFor?(Int(p[1])) {
@@ -303,6 +323,7 @@ final class KVM {
     private func end(_ why: String) {
         guard onMac else { return }
         onMac = false
+        if trip { tripEndedAt = Date() }
         trip = false
         tripTimer?.invalidate()
         HID.shared.send("r")
@@ -311,7 +332,7 @@ final class KVM {
     }
 
     private func checkLease() {
-        guard onMac, lock.withLock({ Date().timeIntervalSince(lastRx) }) > 1 else { return }
+        guard onMac, lock.withLock({ Date().timeIntervalSince(lastRx) }) > KVM.lease else { return }
         end("lease expired")
         write("l")
     }
@@ -336,7 +357,7 @@ final class KVM {
         if !remote && trip {
             write("X")
             end("back from the iPad")
-        } else if remote, !trip, let (id, edge, f) = Layout.edgeUnderCursor() {
+        } else if remote, !trip, Date().timeIntervalSince(tripEndedAt) > 5, let (id, edge, f) = Layout.edgeUnderCursor() {
             UserDefaults.standard.set(["id": Int(id), "edge": edge, "f": f], forKey: "kvm.ipad")
             sendIpad()
         }
@@ -380,7 +401,10 @@ final class KVM {
         case "left": amount = p.x <= d.minX + 0.5 ? -dx : 0; g = (p.y - d.minY) / d.height
         default: amount = p.x >= d.maxX - 1.5 ? dx : 0; g = (p.y - d.minY) / d.height
         }
-        guard amount > 0 else { push = 0; return }
+        let now = Date()
+        guard amount > 0, now.timeIntervalSince(enteredAt) > KVM.pushGrace else { push = 0; return }
+        if now.timeIntervalSince(pushAt) > KVM.pushWindow { push = 0 }
+        pushAt = now
         push += amount
         if push >= KVM.pushNeeded && g >= link.a && g <= link.b {
             push = 0
@@ -403,9 +427,16 @@ final class MovePacer {
     }()
     private var running = false
 
+    private var rx = 0.0, ry = 0.0
+
     func add(_ dx: Int, _ dy: Int) {
+        // Speed scale: `defaults write com.matiasvivancob.screenbridge kvm.gain 1.5` (read live, default 1).
+        let g = UserDefaults.standard.object(forKey: "kvm.gain") as? Double ?? 1
         q.async { [self] in
-            x += dx; y += dy; ticks = 3
+            rx += Double(dx) * g; ry += Double(dy) * g
+            let ix = Int(rx.rounded(.towardZero)), iy = Int(ry.rounded(.towardZero))
+            rx -= Double(ix); ry -= Double(iy)
+            x += ix; y += iy; ticks = 3
             if !running { running = true; timer.resume() }
         }
     }
@@ -429,3 +460,4 @@ final class MovePacer {
         if ticks == 0 && (x != 0 || y != 0) { HID.shared.send("m \(x) \(y)"); x = 0; y = 0 }
     }
 }
+

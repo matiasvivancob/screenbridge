@@ -88,6 +88,7 @@ final class Agent {
         a.sin_family = sa_family_t(AF_INET)
         a.sin_port = discoveryPort.bigEndian
         a.sin_addr.s_addr = INADDR_BROADCAST
+        Net.bind(fd)
         let msg = json(["type": "announce", "name": name, "port": Int(controlPort), "version": 1])
         var failures = 0
         Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { _ in
@@ -115,6 +116,7 @@ final class Agent {
         let fd = socket(AF_INET, SOCK_STREAM, 0)
         var on: Int32 = 1
         setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, socklen_t(MemoryLayout<Int32>.size))
+        Net.bind(fd)
         var a = sockaddr_in()
         a.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
         a.sin_family = sa_family_t(AF_INET)
@@ -330,8 +332,10 @@ final class Session {
             return
         }
         if let old = screens.removeValue(forKey: id) { old.stop() }
-        // The slot number is the display's identity (vendor/product/serial), so macOS remembers its arrangement.
-        guard let s = Screen(index: id, w: w & ~1, h: h & ~1, link: link, settings: enc) else {
+        // The PC monitor's key is the display's identity (serial), so macOS remembers its arrangement; old PCs send none: slot number.
+        let label = (d["label"] as? String).map { String($0.prefix(40)) }
+        let key = d["key"] as? String
+        guard let s = Screen(index: id, w: w & ~1, h: h & ~1, link: link, settings: enc, label: label, key: key.flatMap { $0.isEmpty ? nil : $0 }) else {
             send(["type": "error", "message": "Could not create a virtual display on the Mac."])
             return
         }

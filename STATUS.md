@@ -1,6 +1,6 @@
 # STATUS.md
 
-Last updated: 2026-11-05. Update this whenever state changes.
+Last updated: 2026-11-14. Update this whenever state changes.
 
 ## Git state
 - Mac, branch `unified`: HEAD `4d27585` "KVM: jump from PC bottom edge straight to the iPad". Clean except the five new doc files until committed.
@@ -17,10 +17,31 @@ Last updated: 2026-11-05. Update this whenever state changes.
 ## Incident 2026-11-05 (fixed)
 Mouse/keyboard/iPad dead, screens fine, even after reboot. Cause: old LaunchDaemon `com.matias.vhid-bridge` (root, `vhid-bridge … 47812 192.168.1.97`) started at boot and held port 47812; the new app retried silently. Fix: owner ran `sudo launchctl bootout system/com.matias.vhid-bridge; sudo launchctl disable …`. Verified: log shows `kvm: listening on 47812` + `PC connected`. **Not yet verified across a reboot.**
 
+## 2026-11-14 changes (uncommitted)
+- Mac `KVM.swift`: stale-connection fix (per-connection thread, keepalive, send timeout), push-return needs continuous push after a 0.6 s grace, lease 3 s, `tripEndedAt` stops failed trips re-learning `kvm.ipad`, bind failures logged, pointer speed scale `kvm.gain` (UserDefaults, live, set to 1.5; default 1).
+- PC `kvm.rs` (`kvm-pc`): lease 3 s, stricter `ipad_push` (slide reset, 400 ms dwell). Cause of the "drift left, then back to PC" bug was `ipad_push` firing on the bottom row.
+- PC `kvm.rs`: `show_viewers()` is called on edge entry (`enter_at`) and on every `leave`, so the Mac screen viewers come up fullscreen when you cross and minimize when you return (the hotkey already did this). Owner-tested.
+- PC `kvm.rs`: Raw Input (`WM_INPUT`, `raw_proc`) sends the mouse's raw counts instead of Windows-accelerated deltas (`raw: true` in `kvm.json`; `false` goes back to the old way). Mac `kvm.gain` = 1.0 felt right (owner: "perfect"). Mac also holds a `beginActivity` token (App Nap guard).
+- Measured: network ~1.4 ms to PC, no packet problems. Mac under memory pressure (15 GB used, 6 GB compressed) and Content Caching on.
+
+## 2026-11-15: latency findings (uncommitted)
+- Lag is the screen stream, not input: with the MacBook screen the KVM feels great. Wired ping 1.7 ms; Wi-Fi is much worse (Mac avg 12 ms/spikes 91; PC→Mac 51/177), so stay wired.
+- 120 fps on the 2560x1440 felt same or worse; back to 60.
+- Timing probe (`timing display N` log lines): capture lag ~0, Mac encode was 9.5 ms. Low-latency rate control off (pref `enc.llrc` = false, overrides the viewer's `L`) gives ~7 ms and owner says it feels better. Bitrate has no effect; H.264 is slower (8.4 ms). ~7 ms looks like the hardware floor.
+- Next suspects: PC decode/present (~8 ms refresh wait at 60 Hz), `MovePacer` 6 ms.
+- Gotchas: after the PC app is killed the Mac keeps a stale video session, so restart the Mac app. Never round-trip `config.json` through PowerShell JSON cmdlets (corrupts UTF-8 `mac_name`); use `[IO.File]::ReadAllText/WriteAllText` with UTF-8 no BOM.
+
+## 2026-11-19: display identity + network picker (deployed and verified, uncommitted)
+- PC sends `label` (EDID model name from the registry, " 2"/" 3" for identical models) and `key` (stable monitor device path) in `layout` and `add`. Mac names the display "<label> (ScreenBridge)" and uses serial = FNV-1a(key), productID 0x1000, so each physical monitor keeps its arrangement whatever slot it sits in. Old PCs (no key) keep the slot-based identity. One-time re-arrange needed after the first run. `retina.N` pref is still per slot.
+- Mac menu "Network": Automatic or an active interface (`Net.swift`, pref `net.iface`). Sockets are pinned with `IP_BOUND_IF` (announce, control listener, KVM listener, video UDP). Picking one relaunches the Mac app. PC `kvm.json` host `"auto"` follows the discovered Mac IP (`kvm.rs` `resolve_host`); a fixed IP in `kvm.json` breaks when the Mac switches interface. No PC-side picker: Windows routes by destination.
+- Verified 2026-11-19: three displays named "C24F390 1/LG ULTRAGEAR/C24F390 2 (ScreenBridge)" with the same hashed serials across restarts; `net.iface` en0 (Wi-Fi) and en7 (Ethernet) each bound every socket to that IP and the PC reconnected KVM at the new IP. Not checked: the menu itself, the arrangement.
+- **Ghost displays:** if the built-in screen is asleep, macOS neither tears down nor creates virtual displays: the old ones linger and new ones are "refused". `caffeinate -u -t 2` wakes it and the ghosts vanish; then relaunch. Seen 2026-11-19 after leaving the Mac idle.
+
 ## Known weak spots (start the bug hunt here)
+0. Mac wired adapter `en11` is a USB 10/100 LAN dongle (100 Mbit max, not a cable fault). A gigabit adapter would help video and jitter.
 1. `KVM.serve()` loops on `listenSocket()` failure with `sleep(5)` and logs nothing. Hard to diagnose (see incident).
 2. **Stuttering** the owner perceives on the PC viewer is unresolved. Measured: Google Drive paused cut lost packets 66→13 and max encode 94→69 ms, but owner says it feels the same. Mac load ~9 on 8 cores (WindowServer, Chrome, Claude app, a computer-use service). Frame-arrival jitter and presentation cadence were never measured. Real VRR was shelved; idle-display fps cap was dropped (capture already sends ~1 fps when idle).
-3. Saved iPad position (`kvm.ipad` in UserDefaults: display id, edge, fraction) goes stale because display ids change on restart. `startTrip` falls back to the main display and re-saves; check other readers of that key.
+3. Saved iPad position (`kvm.ipad` in UserDefaults: display id, edge, fraction) goes stale because display ids change on restart. `startTrip` falls back to the main display and re-saves; check other readers of that key. **Seen 2026-11-05:** the saved edge was `right` (wrong) so PC→iPad trips failed ("Universal Control didn't take over"); using Mac→iPad once re-learned `bottom` and the PC jump worked. `ucChanged` learns the edge from wherever the cursor is when Universal Control engages, so one odd crossing can poison it.
 4. `ipad_push` (PC `kvm.rs`): fires after ≥8 mouse events over ≥150 ms with gaps ≤250 ms on the bottom row. Heuristic; could misfire on taskbar interaction or miss on a high-DPI/clamped hook.
 5. `startTrip` timer (10 ms ticks, up to 1.5 s) stops on the next tick after Universal Control takes over; may send a few extra `m 0 6`. Races between `ucChanged`, `end()` and the timer are plausible.
 6. Protocol is plain TCP, restricted only by source IP (`kvm.pcAddress`, default `192.168.1.97`). No auth/encryption.

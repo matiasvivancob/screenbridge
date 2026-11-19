@@ -12,12 +12,16 @@ Ordered roughly by value. Tick or delete items as they finish and mirror the res
 - [ ] Security pass: KVM TCP port accepts any connection from one IP; helper socket; anything that parses untrusted input.
 
 ## Known issues to fix
+- Display identity + network picker are deployed (STATUS.md). Left: owner arranges the displays once, checks the Network menu, then commit. PC `kvm.json` host must stay `"auto"`.
 - [ ] Log a clear error when port 47812 can't be bound (names the owner if possible) instead of retrying silently. (`KVM.serve`)
 - [ ] Confirm the old daemon stays off after a reboot.
 - [ ] Perceived stutter: add PC-side measurement of frame inter-arrival and present-time jitter per display, then decide (pacing fix vs Mac CPU load vs VRR). Ask the owner whether pointer or content stutters, during drag/scroll or steady motion, which display.
 - [ ] iPad pointer feels slower after the PC-bottom-edge jump (owner accepts it; low priority). Idea: compare HID report rates between the two routes.
 - [ ] Stale `kvm.ipad` display id after restart: re-learn or key by edge+fraction only.
 - [ ] Reduce/dedupe log noise (announce failures, `-12900`).
+
+- [ ] Make low-latency RC off the default (pref `enc.llrc` is set to false on this Mac; PC `low_latency_rc` still true) and drop the PC option or send `L0`.
+- [ ] Measure PC decode/present latency per display; consider removing the 6 ms `MovePacer`.
 
 ## Cleanup and docs
 - [ ] Update `docs/PROTOCOL.md`, `ARCHITECTURE.md`, `USAGE.md`, `TROUBLESHOOTING.md` for the unified KVM, the helper, the iPad trip (`E`/`X`) and the port clash.
