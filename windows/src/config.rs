@@ -209,6 +209,8 @@ pub struct Monitor {
     /// Stable hardware path; `\\.\DISPLAYn` names get renumbered by Windows after sleep or reconnects.
     pub device: String,
     pub name: String,
+    /// Model name from the monitor's EDID (e.g. "LG ULTRAGEAR"); the device path's model code if it has none.
+    pub friendly: String,
     pub rect: RECT,
     pub primary: bool,
 }
@@ -225,6 +227,23 @@ impl Monitor {
     }
 }
 
+/// Model name from the monitor's EDID (display descriptor 0xFC), read from the registry via the device-interface path.
+fn edid_name(device: &str) -> Option<String> {
+    use windows::Win32::System::Registry::*;
+    let mut p = device.split('#');
+    let (_, model, inst) = (p.next()?, p.next()?, p.next()?);
+    let sub = windows::core::HSTRING::from(format!("SYSTEM\\CurrentControlSet\\Enum\\DISPLAY\\{model}\\{inst}\\Device Parameters"));
+    let mut buf = [0u8; 512];
+    let mut n = buf.len() as u32;
+    let r = unsafe { RegGetValueW(HKEY_LOCAL_MACHINE, &sub, windows::core::w!("EDID"), RRF_RT_REG_BINARY, None, Some(buf.as_mut_ptr().cast()), Some(&mut n)) };
+    let e = buf.get(..n as usize).filter(|_| r.0 == 0)?;
+    let name = (54..=108).step_by(18).find_map(|i| {
+        let d = e.get(i..i + 18)?;
+        (d[..4] == [0, 0, 0, 0xFC]).then(|| String::from_utf8_lossy(&d[5..]).split('\n').next().unwrap_or("").trim().to_string())
+    });
+    name.filter(|s| !s.is_empty()).or_else(|| Some(model.to_string()))
+}
+
 /// PC monitors in physical pixels (call after the process is per-monitor DPI aware).
 pub fn monitors() -> Vec<Monitor> {
     unsafe extern "system" fn cb(m: HMONITOR, _: HDC, _: *mut RECT, out: LPARAM) -> BOOL {
@@ -238,7 +257,8 @@ pub fn monitors() -> Vec<Monitor> {
             let ok = unsafe { EnumDisplayDevicesW(windows::core::PCWSTR(mi.szDevice.as_ptr()), 0, &mut dd, windows::Win32::UI::WindowsAndMessaging::EDD_GET_DEVICE_INTERFACE_NAME) }.as_bool();
             let id = String::from_utf16_lossy(&dd.DeviceID[..dd.DeviceID.iter().position(|&c| c == 0).unwrap_or(0)]);
             let device = if ok && !id.is_empty() { id } else { name.clone() };
-            v.push(Monitor { device, name, rect: mi.monitorInfo.rcMonitor, primary: mi.monitorInfo.dwFlags & 1 != 0 });
+            let friendly = edid_name(&device).unwrap_or_default();
+            v.push(Monitor { device, name, friendly, rect: mi.monitorInfo.rcMonitor, primary: mi.monitorInfo.dwFlags & 1 != 0 });
         }
         true.into()
     }

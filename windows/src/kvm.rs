@@ -35,6 +35,7 @@ use windows::Win32::System::Memory::*;
 use windows::Win32::System::StationsAndDesktops::*;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+use windows::Win32::UI::Input::{GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RID_INPUT, RIDEV_INPUTSINK, RIM_TYPEMOUSE, RegisterRawInputDevices};
 use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::*;
@@ -52,6 +53,8 @@ pub struct KvmCfg {
     pub port: u16,
     /// Pointer speed multiplier on top of Windows' own acceleration.
     pub gain: f64,
+    /// Send the mouse's raw counts (no Windows acceleration); the Mac applies its own pointer settings.
+    pub raw: bool,
     /// Share the clipboard (text, PNG, files) with the Mac.
     pub clip: bool,
     /// Side of the PC screens the Mac sits on: top, bottom, left or right.
@@ -67,7 +70,7 @@ pub struct KvmCfg {
 
 impl Default for KvmCfg {
     fn default() -> Self {
-        KvmCfg { enabled: false, host: "192.168.1.104".into(), port: 47812, gain: 1.0, clip: true, side: "bottom".into(), offset: None, mods: [0, 2, 1], hotkey: "Ctrl+Shift+Alt+Home".into() }
+        KvmCfg { enabled: false, host: "192.168.1.104".into(), port: 47812, gain: 1.0, raw: true, clip: true, side: "bottom".into(), offset: None, mods: [0, 2, 1], hotkey: "Ctrl+Shift+Alt+Home".into() }
     }
 }
 
@@ -648,6 +651,7 @@ struct Hooks {
     push_n: u32,
     push_t0: u64,
     push_last: u64,
+    push_x: i32,
 }
 
 thread_local! {
@@ -686,12 +690,16 @@ fn ipad_push(h: &mut Hooks, l: &Link, p: POINT) -> Option<f64> {
     if !at {
         return None;
     }
+    if h.push_n > 0 && (p.x - h.push_x).abs() > 120 {
+        h.push_n = 0; // sliding along the row toward something else, not pushing down
+    }
     if h.push_n == 0 {
         h.push_t0 = now;
+        h.push_x = p.x;
     }
     h.push_n += 1;
     h.push_last = now;
-    (h.push_n >= 8 && now - h.push_t0 >= 150).then(|| (p.x - m.x) as f64 / m.w as f64)
+    (h.push_n >= 8 && now - h.push_t0 >= 400).then(|| (p.x - m.x) as f64 / m.w as f64)
 }
 
 fn buttons_down() -> bool {
@@ -707,6 +715,7 @@ fn hold_local(h: &mut Hooks) {
 /// Cursor pushed through the edge at pos.
 fn enter_at(h: &mut Hooks, l: &Link, pos: i32) {
     let f = ((pos as f64 - l.mac_start) / l.mac_len).clamp(0.0, 1.0);
+    show_viewers(true);
     enter(h, format!("e {f:.4}"));
 }
 
@@ -739,6 +748,7 @@ fn leave(h: &mut Hooks, tell_mac: bool) {
         post("l".into());
     }
     REMOTE.store(false, SeqCst);
+    show_viewers(false);
     hide_cursor(false);
     h.down.clear();
     h.buttons.clear();
@@ -801,10 +811,12 @@ unsafe extern "system" fn mouse_proc(n: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                     } else {
                         (px, py)
                     };
-                    let g = cfg().gain;
-                    let mut a = ACC.lock().unwrap();
-                    a.0 += (m.pt.x - ox) as f64 * g;
-                    a.1 += (m.pt.y - oy) as f64 * g;
+                    let c = cfg();
+                    if !c.raw {
+                        let mut a = ACC.lock().unwrap();
+                        a.0 += (m.pt.x - ox) as f64 * c.gain;
+                        a.1 += (m.pt.y - oy) as f64 * c.gain;
+                    }
                     return LRESULT(1);
                 }
                 WM_LBUTTONDOWN => (1, true),
@@ -984,6 +996,13 @@ fn viewers() -> Vec<(HWND, usize)> {
     v
 }
 
+/// Viewers up and fullscreen, or minimized.
+fn show_viewers(on: bool) {
+    for (w, _) in viewers() {
+        unsafe { _ = PostMessageW(Some(w), WM_VIEWER_SHOW, WPARAM(on as usize), LPARAM(0)) };
+    }
+}
+
 /// The hotkey: to the Mac with the viewers brought up, the cursor landing on the Mac screen under the PC cursor;
 /// or back to the PC with the viewers minimized and the cursor where it was.
 fn switch(h: &mut Hooks) {
@@ -1047,8 +1066,41 @@ fn hook(h: &mut Hooks) {
     }
 }
 
+/// Raw mouse counts (WM_INPUT) while the Mac has the input: one count is one count, no Windows pointer curve.
+unsafe extern "system" fn raw_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if msg == WM_INPUT && REMOTE.load(SeqCst) {
+        let mut buf = [0u64; 12]; // RAWINPUT is 48 bytes on x64; u64 keeps it aligned
+        let mut size = size_of_val(&buf) as u32;
+        let n = unsafe { GetRawInputData(HRAWINPUT(l.0 as _), RID_INPUT, Some(buf.as_mut_ptr().cast()), &mut size, size_of::<RAWINPUTHEADER>() as u32) };
+        let r = unsafe { &*(buf.as_ptr() as *const RAWINPUT) };
+        if n != u32::MAX && r.header.dwType == RIM_TYPEMOUSE.0 {
+            let m = unsafe { r.data.mouse };
+            if m.usFlags.0 & 1 == 0 {
+                // relative (MOUSE_MOVE_RELATIVE = 0)
+                let g = cfg().gain;
+                let mut a = ACC.lock().unwrap();
+                a.0 += m.lLastX as f64 * g;
+                a.1 += m.lLastY as f64 * g;
+            }
+        }
+    }
+    unsafe { DefWindowProcW(hwnd, msg, w, l) }
+}
+
+fn raw_window() {
+    unsafe {
+        let inst = GetModuleHandleW(None).unwrap_or_default();
+        let wc = WNDCLASSW { lpfnWndProc: Some(raw_proc), hInstance: inst.into(), lpszClassName: w!("ScreenBridgeKvmRaw"), ..Default::default() };
+        RegisterClassW(&wc);
+        let Ok(hwnd) = CreateWindowExW(WINDOW_EX_STYLE(0), w!("ScreenBridgeKvmRaw"), w!(""), WINDOW_STYLE(0), 0, 0, 0, 0, Some(HWND_MESSAGE), None, Some(inst.into()), None) else { return };
+        let d = RAWINPUTDEVICE { usUsagePage: 1, usUsage: 2, dwFlags: RIDEV_INPUTSINK, hwndTarget: hwnd };
+        _ = RegisterRawInputDevices(&[d], size_of::<RAWINPUTDEVICE>() as u32);
+    }
+}
+
 fn hook_thread(ready: SyncSender<()>) {
     HOOK_TID.store(unsafe { GetCurrentThreadId() }, SeqCst);
+    raw_window();
     let mut msg = MSG::default();
     unsafe { _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE) }; // create the queue before anyone posts to it
     HOOKS.with_borrow_mut(hook);
@@ -1067,12 +1119,24 @@ fn hook_thread(ready: SyncSender<()>) {
                 HOOKS.with_borrow_mut(|h| leave(h, false));
                 place_at(msg.wParam.0 as f64 / 1e6);
             }
-            _ => {}
+            _ => unsafe { _ = DispatchMessageW(&msg) },
         }
     }
 }
 
 // ---------------------------------------------------------------- network
+
+/// Host "auto" follows the Mac that ScreenBridge discovered (the preferred one if set, else the most recently seen),
+/// so changing the Mac's network interface needs no edit here.
+fn resolve_host(host: &str) -> String {
+    if host != "auto" {
+        return host.to_string();
+    }
+    let want = config::Config::load().mac_name;
+    let macs = config::load_discovered();
+    let m = macs.iter().filter(|m| want.is_empty() || m.name == want).max_by_key(|m| m.last_seen).or_else(|| macs.iter().max_by_key(|m| m.last_seen));
+    m.and_then(|m| m.address.rsplit_once(':').map(|(ip, _)| ip.to_string())).unwrap_or_else(|| host.to_string())
+}
 
 fn reader() {
     loop {
@@ -1085,6 +1149,7 @@ fn reader() {
             let c = cfg();
             (c.host.clone(), c.port)
         };
+        let host = resolve_host(&host);
         let s = (host.as_str(), port).to_socket_addrs().ok().and_then(|mut a| a.next()).and_then(|a| TcpStream::connect_timeout(&a, Duration::from_secs(3)).ok());
         if let Some(s) = s
             && let Ok(w) = s.try_clone()
@@ -1248,7 +1313,7 @@ fn flusher() {
             rehook = Instant::now();
             post_hook(WM_REHOOK, 0); // stay ahead of hooks other programs add later
         }
-        if since_rx > 1000 || !on_default_desktop() {
+        if since_rx > 3000 || !on_default_desktop() {
             post_hook(WM_LEAVE, 1);
         }
     }
@@ -1594,7 +1659,7 @@ mod tests {
 
     #[test]
     fn link_line_matches_kvmbridge_format() {
-        let mon = Monitor { device: String::new(), name: String::new(), rect: RECT { left: 0, top: 0, right: 2560, bottom: 1440 }, primary: true };
+        let mon = Monitor { device: String::new(), name: String::new(), friendly: String::new(), rect: RECT { left: 0, top: 0, right: 2560, bottom: 1440 }, primary: true };
         let c = KvmCfg { offset: Some(0), ..KvmCfg::default() };
         let l = build(&c, "0,0,1512,982,1", &[mon]);
         assert_eq!(l.line, "c top 0.0000 1.0000 1");
