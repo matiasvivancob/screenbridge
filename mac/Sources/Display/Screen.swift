@@ -304,7 +304,8 @@ final class Screen: NSObject, SCStreamOutput, SCStreamDelegate {
                 }
             case "F": if let v, v == 60 || v == 120 { e.fps = v }
             case "S": e.speed = m == "S1"
-            case "L": e.lowLatencyRC = m == "L1"
+            // Pref `enc.llrc` wins over the viewer (which repeats "L" every 2 s), as in makeSession().
+            case "L": e.lowLatencyRC = UserDefaults.standard.object(forKey: "enc.llrc") as? Bool ?? (m == "L1")
             case "V":
                 guard m == "V0" || m == "V1", self.hidden != (m == "V0") else { return }
                 self.hidden = m == "V0"
@@ -336,7 +337,8 @@ final class Screen: NSObject, SCStreamOutput, SCStreamDelegate {
                 self.cfg.minimumFrameInterval = self.frameInterval
                 self.stream?.updateConfiguration(self.cfg) { err in if let err { log("frame rate change: \(err)") } }
             }
-            let sameEncoder = (e.codec, e.fps, e.speed, e.lowLatencyRC) == (old.codec, old.fps, old.speed, old.lowLatencyRC)
+            let sameEncoder = (e.codec, e.fps, e.speed) == (old.codec, old.fps, old.speed)
+                && (e.codec.isSoftware || e.lowLatencyRC == old.lowLatencyRC)  // LLRC is VideoToolbox-only
             if sameEncoder, let s = self.session {
                 VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: e.mbps * 1_000_000))
                 log("display \(self.index + 1): bitrate \(e.mbps) Mbps")
@@ -521,7 +523,6 @@ final class Screen: NSObject, SCStreamOutput, SCStreamDelegate {
             }
             CVPixelBufferUnlockBaseAddress(pb, .readOnly)
             if n > 0 {
-                self.encodeFailures = 0
                 self.sendFrame(Array(out[0..<Int(n)]), key: isKey != 0, codec: codec, encodeNs: DispatchTime.now().uptimeNanoseconds - t0)
             } else if n < 0 {
                 self.q.async {
@@ -532,6 +533,7 @@ final class Screen: NSObject, SCStreamOutput, SCStreamDelegate {
                 }
             }
             self.q.async {
+                if n > 0 { self.encodeFailures = 0 }
                 self.softBusy = false
                 if let next = self.softPending {
                     self.softPending = nil

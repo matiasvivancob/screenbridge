@@ -21,6 +21,9 @@ final class Pointer {
         0x16C0_27DA: Profile(linear: true, speed: 0.5),                                    // Karabiner virtual pointer (the PC)
     ]
 
+    /// Whether the virtual pointer (the PC) takes linear scaling; nil until seen. Main thread.
+    static var virtualSupportsLinear: Bool?
+
     private let client = IOHIDEventSystemClientCreateSimpleClient(kCFAllocatorDefault)
     private let manager = IOHIDManagerCreate(kCFAllocatorDefault, 0)
     private var lastDevice: IOHIDDevice?
@@ -71,8 +74,20 @@ final class Pointer {
         guard let services = IOHIDEventSystemClientCopyServices(client) as? [IOHIDServiceClient] else { return }
         for s in services where IOHIDServiceClientConformsTo(s, 1, 2) != 0 || IOHIDServiceClientConformsTo(s, 1, 1) != 0 {
             let n = { (k: String) in IOHIDServiceClientCopyProperty(s, k as CFString) as? Int ?? 0 }
-            if let p = Self.profiles[n(kIOHIDVendorIDKey) << 16 | n(kIOHIDProductIDKey)] { apply(p, s) }
+            let k = n(kIOHIDVendorIDKey) << 16 | n(kIOHIDProductIDKey)
+            if k == 0x16C0_27DA { noteVirtual(s) }
+            if let p = Self.profiles[k] { apply(p, s) }
         }
+    }
+
+    /// Logs the virtual pointer's linear support when it is first seen or changes; the PC profile then re-maps.
+    private func noteVirtual(_ s: IOHIDServiceClient) {
+        let linear = IOHIDServiceClientCopyProperty(s, "HIDUseLinearScalingMouseAcceleration" as CFString) != nil
+        guard linear != Self.virtualSupportsLinear else { return }
+        Self.virtualSupportsLinear = linear
+        let accel = IOHIDServiceClientCopyProperty(s, "HIDPointerAcceleration" as CFString) as? Int
+        log("pointer: virtual HID linear=\(linear), accel=\(accel.map { String(Double($0) / 65536) } ?? "?")")
+        if let json = UserDefaults.standard.string(forKey: "kvm.pcMouse") { applyWindowsMouse(json) }
     }
 
     private func apply(_ p: Profile, _ s: IOHIDServiceClient) {

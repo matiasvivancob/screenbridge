@@ -43,7 +43,8 @@ Decisions worth knowing:
 - **Keyframe on demand.** The viewer asks (`K`) when it loses sync; a static screen produces no frames, so the last
   captured buffer is re-encoded to carry the keyframe.
 - **Watchdog.** No message from the PC for 6 s ends the session and the virtual displays go away with the objects.
-- **Virtual display identity** uses fixed vendor/product/serial per slot so macOS remembers the arrangement.
+- **Virtual display identity** uses a serial hashed (FNV-1a) from the PC monitor's stable device path, so macOS remembers each monitor's arrangement whatever slot it uses (slot-based for PCs that send no key).
+- **Minimized viewers** send `V0`; the Mac drops that display's capture to 1 fps and skips encoding until `V1`.
 
 ## PC (`windows/src`)
 
@@ -63,7 +64,7 @@ Decisions worth knowing:
 - **The pointer travels separately** (optional, on by default). The Mac leaves it out of the captured video and a
   4 ms timer reads its position (`CGEvent(source: nil)`, no permission needed); a 50 ms watcher renders the system cursor
   (`NSCursor.currentSystem`) to premultiplied BGRA and sends it over TCP only when it changes. The viewer draws the sprite
-  over the latest decoded picture with a tiny D3D11 pipeline, so the pointer moves at the monitor's refresh rate with
+  over the latest decoded picture with a tiny D3D11 pipeline (always visible: macOS hides the pointer while typing), so the pointer moves at the monitor's refresh rate with
   none of the capture/encode/decode delay. Position, hotspot and shape orientation were checked on real hardware
   (`tools/cursor_probe.swift`). Windows, text and anything that reacts to the pointer still go through the video path.
 - **GPU all the way.** The decoder outputs D3D11 textures; the video processor converts and scales them straight into the
@@ -84,7 +85,8 @@ PC hooks ──▶ TCP 47812 ──▶ KVM.swift ──▶ MovePacer ──▶ H
 - **The PC decides when to cross.** Low-level hooks watch the cursor; at the linked edge it sends `e f`, parks its own
   cursor and streams raw mouse counts (`m dx dy`), buttons, wheel and keys. Pushing back through the Mac's linked edge
   sends `x f` and the PC takes over again. A 3 s lease returns input to the Mac if the PC goes quiet.
-- **Real HID on the Mac.** Events go to a root helper over a unix socket and come out of the Karabiner DriverKit
+- **Real HID on the Mac.** Events go to a root helper over a unix socket (it accepts only the console user's process
+  signed as `com.matiasvivancob.screenbridge` by the helper's own team) and come out of the Karabiner DriverKit
   virtual keyboard/mouse, so macOS, apps and Universal Control treat them as hardware. `MovePacer` spreads each motion
   packet over the gap since the previous one (2 ms ticks), so 125 Hz input from the PC doesn't look jerky.
 - **Same feel as on Windows.** The PC sends its Windows mouse profile (`P`) and the Mac sets its pointer gain from it.

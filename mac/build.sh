@@ -44,7 +44,7 @@ lipo -create build/obj/ScreenBridge-arm64 build/obj/ScreenBridge-x86_64 -output 
 
 # Root input helper (Karabiner virtual HID), registered by the app with SMAppService.
 clang++ -std=c++2b -O2 -mmacosx-version-min=13.0 -arch arm64 -arch x86_64 -I"$KDK/include" -I"$KDK/vendor/vendor/include" \
-  HIDHelper/main.cpp -o "$APP/Contents/MacOS/screenbridge-hid" -framework IOKit -framework CoreFoundation
+  HIDHelper/main.cpp -o "$APP/Contents/MacOS/screenbridge-hid" -framework IOKit -framework CoreFoundation -framework Security
 cp HIDHelper/com.matiasvivancob.screenbridge.hid.plist "$APP/Contents/Library/LaunchDaemons/"
 
 if [ "$SOFT" = 1 ]; then

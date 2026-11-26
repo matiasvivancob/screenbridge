@@ -52,11 +52,11 @@ The title bar shows live numbers, for example `60 fps · Mac encode 12.8 ms (max
 | **Bitrate** | 20–40 Mbps is plenty on wired gigabit for a 1440p desktop. |
 | **Frame rate** | 60 is right for most monitors. 120 halves the capture wait and looks smoother on a 120/144 Hz monitor, at more GPU cost on the Mac. |
 | **Prioritize encoding speed** | Trades some quality for lower encode time. |
-| **Apple low-latency rate control** | Leave on unless a particular Mac encodes slowly with it. |
+| **Apple low-latency rate control** | Off by default (encoding measured faster without it). The Mac pref `enc.llrc` overrides this when set. |
 | **Draw the cursor on the PC (lowest pointer lag)** | On by default. Draw the Mac pointer separately from video for lower pointer lag; the starting value for each viewer. |
 
 Saved settings are picked up within a couple of seconds: a display that is on is rebuilt if its size or monitor changed;
-stream settings, including cursor overlay, apply to the next display you turn on. The F10 menu changes a running display immediately but isn't saved.
+stream settings, including cursor overlay, apply to the next display you turn on. The F10 menu changes a running display immediately and saves the choice as the new default (bitrate, codec and frame rate for that display only).
 
 ## Keyboard, mouse and clipboard (KVM)
 
@@ -67,13 +67,13 @@ Synergy or KvmBridge at the same time.
 
 | Tab | Setting |
 |---|---|
-| Layout | **Share this PC's keyboard and mouse with the Mac**, the Mac's address (`auto` follows the discovered Mac) and port 47812, **Pointer speed on the Mac**. Drag the Mac block next to your monitors; the green line is the linked edge. **Jump to the iPad from**: a PC screen and side (bottom, top, left, right or off); the purple line shows it. **Arrange the Mac's own screens** moves the Mac displays (sent to the Mac). |
+| Layout | **Share this PC's keyboard and mouse with the Mac**, the Mac's address (`auto` follows the discovered Mac) and port 47812, **Pointer speed on the Mac**. Drag the Mac block next to your monitors; the green line is the linked edge. **Jump to the iPad from**: a PC screen and side (bottom, top, left, right or off); the purple line shows it. **Allow edge continuity** (default on): off = crossing edges does nothing in either direction, only the hotkey and Pause/Break switch; **Keep iPad edge jump** keeps the purple edge working while it is off. **Allow screen change** (default on): off = edge crossings and returns leave the Mac viewers as they are (the hotkey still brings them up and minimizes them). **Mouse update rate**: 1000 Hz (default), 500 Hz or 250 Hz for raw motion sent to the Mac. **Arrange the Mac's own screens** moves the Mac displays (sent to the Mac). |
 | Keys | Which PC key sends Control, Option and Command. **Switch-computer hotkey** (default Ctrl+Shift+Alt+Home) brings the Mac screens up and the input to the Mac; press it again to come back. Pause/Break always brings input back to the PC. |
 | Clipboard | **Share the clipboard with the Mac**: text, images (PNG) and files up to 8 MB. |
 
 **Using it:**
 - Push the pointer through the green edge to move onto the Mac; push back through the same Mac edge to return.
-  The Mac's screen viewers come up fullscreen when you cross and minimize when you return.
+  The Mac's screen viewers come up fullscreen when you cross and minimize when you return (unless **Allow screen change** is off).
 - Push the purple edge for about half a second to go straight to the iPad. The first time, cross from the Mac to the
   iPad once so the Mac learns where the iPad sits; it re-learns by itself if the arrangement changes.
 - Mac menu → **Network** pins ScreenBridge to one network interface (Automatic by default). Keep the PC's Mac address `auto`.
@@ -88,7 +88,7 @@ driver must be installed and active.
 |---|---|
 | `%APPDATA%\ScreenBridge\config.json` | PC settings and this PC's id |
 | `%APPDATA%\ScreenBridge\discovered.json` | Macs heard on the network |
-| `%APPDATA%\ScreenBridge\kvm.json` | KVM settings (`ipad_side`, `ipad_screen`, hotkey, keys, clipboard) |
+| `%APPDATA%\ScreenBridge\kvm.json` | KVM settings (`ipad_side`, `ipad_screen`, `edge_continuity`, `ipad_without_edge`, `screen_change`, `poll_ms`, hotkey, keys, clipboard) |
 | `%APPDATA%\ScreenBridge\kvm-state.json` | Last Mac display layout and iPad position, cached for the Layout tab |
 | Mac: `defaults read com.matiasvivancob.screenbridge allowedPCs` | PCs allowed on this Mac |
 | Mac: `defaults read com.matiasvivancob.screenbridge kvm.ipad` | Where the Mac thinks the iPad is (display id, edge, fraction) |

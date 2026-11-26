@@ -50,7 +50,7 @@ replaces the first only after the Mac has approved it.
 - A connection that has not said `hello` within 10 seconds is dropped, so it can't tie up the Mac.
 - The Mac drops the PC if it hears nothing for 6 seconds; the PC drops the Mac after 8 seconds without any message.
   The PC then reconnects every few seconds and restores the displays that were on, unless the Mac said `bye` or the user disconnected.
-- A display's identity on the Mac is its `id` (vendor/product/serial are derived from it), so macOS remembers where the user put it.
+- A display's identity on the Mac is its serial: FNV-1a of the PC monitor's `key` (stable device path, sent in `layout`/`add` with `label`, the EDID model name), product 0x1000. So each physical monitor keeps its arrangement whatever slot it uses. A PC that sends no `key` gets the old slot-based identity.
 
 ## Video (UDP)
 One socket per display, Mac → `pc_ip:port`. Each datagram is a 9-byte header and a payload of at most 1200 bytes
@@ -78,7 +78,9 @@ because UDP has no acknowledgement):
 | `C264` / `C265` / `CAV1` / `CVP9` | codec |
 | `F60` / `F120` | frame rate |
 | `S0` / `S1` | prioritize encoding speed over quality |
-| `L0` / `L1` | Apple low-latency rate control |
+| `L0` / `L1` | Apple low-latency rate control (the Mac pref `enc.llrc`, when set, wins) |
+| `P0` / `P1` | cursor overlay off/on (below) |
+| `V0` / `V1` | viewer minimized / restored: the Mac drops capture to 1 fps and stops encoding that display; on `V1` it sends a keyframe |
 
 ## Side-channel packets (Mac → PC, same UDP socket as the video)
 
@@ -107,7 +109,7 @@ on `P0` it paints the pointer into the video again and stops.
 | Byte | Field |
 |---|---|
 | 0 | kind = `0x02` |
-| 1 | flags: bit0 = pointer visible (macOS hides it while typing), bit1 = pointer is on *this* display |
+| 1 | flags: bit0 = pointer visible (always set: macOS hides the pointer while typing, which on the PC looks like it vanished), bit1 = pointer is on *this* display |
 | 2–3 | seq, u16, +1 per state packet sent on this display (wraps; receivers drop a packet older than the newest seen, by modular compare) |
 | 4–5 | x, i16: pointer **hotspot** in this display's pixels (the stream's pixel grid), may be outside the display when bit1 is 0 |
 | 6–7 | y, i16, same |
@@ -132,17 +134,18 @@ the latest state; until the named shape has arrived it keeps drawing the previou
 ## KVM (TCP 47812 on the Mac)
 
 The full, current list is the header comment of `mac/Sources/KVM/KVM.swift`. One `\n`-terminated line per message.
-The Mac accepts connections only from its configured PC address. Fractions are of the bounding box of all Mac displays.
+The Mac accepts connections only from its configured PC address (`kvm.pcAddress`) or the PC its display link has approved. Fractions are of the bounding box of all Mac displays.
 
 | PC → Mac | Meaning |
 |---|---|
-| `e f` | the PC cursor crossed onto the Mac at fraction `f` of the linked edge; input follows |
+| `e f [display x y]` | the PC cursor crossed onto the Mac at fraction `f` of the linked edge; input follows (input sent right after `e` is kept). With `display x y` (computer-switch hotkey) it lands on that ScreenBridge display at fraction `x,y` |
 | `m dx dy`, `b n 0/1`, `w v h`, `k usage 0/1`, `C usage 0/1`, `r` | motion, button, wheel, key, consumer key, release all |
 | `l` / `h` | the PC took input back / heartbeat (1 s; 3 s of silence ends the session) |
 | `E f` | iPad jump: the PC pushed its configured iPad edge at fraction `f` |
 | `P <json>` | the PC's Windows mouse profile (speed, precision curve, raw, gain) |
-| `c edge a b clip`, `La id,x,y;...` | linked Mac edge and range, clipboard on/off; move Mac displays |
-| `t <base64>` | clipboard: text, PNG or a `KVMFILES` container (up to 8 MB) |
+| `c edge a b clip [edgecont]`, `La id,x,y;...` | linked Mac edge and range, clipboard on/off, edge continuity on/off (5th token, `1` if omitted; `0` = the Mac ignores its own edge for returning); move Mac displays |
+| `t <base64>` | clipboard: text, PNG or a `KVMFILES` container (up to 8 MB; at most 1000 files) |
+| `R` | restart the Mac app |
 
 | Mac → PC | Meaning |
 |---|---|
@@ -152,3 +155,4 @@ The Mac accepts connections only from its configured PC address. Fractions are o
 | `g x,y,w,h,id;...` | Mac displays, on connect and on change |
 | `Li id edge f` | where the iPad is (learned from Universal Control) |
 | `t <base64>` | clipboard |
+| `R` | restart the PC app (Mac menu "Restart ScreenBridge (Mac and PC)") |

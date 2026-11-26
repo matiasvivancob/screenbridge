@@ -5,6 +5,7 @@ Last updated: 2026-11-26. Update this whenever state changes.
 ## Git state
 - Mac, branch `unified`: HEAD "Docs: describe the unified KVM and iPad jump". Clean.
 - PC (`D:\Github\screenbridge`, branch `kvm-pc`): HEAD `2cdb740` "KVM: configurable iPad jump edge, mouse profile, raw-input fix". Untracked there: `docs/trailer-script.md`, `windows/bench-run.cmd`, `bench-run.vbs`. (`bench-run.*` are needed by the `sbrun` scheduled task.)
+- Uncommitted on both: the 2026-11-26 hardening fixes and the KVM toggles / 1000 Hz work (sections below).
 - Nothing pushed anywhere. The two branches are unmerged.
 
 ## Works (owner-tested)
@@ -17,41 +18,55 @@ Last updated: 2026-11-26. Update this whenever state changes.
 ## Incident 2026-11-05 (fixed)
 Mouse/keyboard/iPad dead, screens fine, even after reboot. Cause: old LaunchDaemon `com.matias.vhid-bridge` (root, `vhid-bridge … 47812 192.168.1.97`) started at boot and held port 47812; the new app retried silently. Fix: owner ran `sudo launchctl bootout system/com.matias.vhid-bridge; sudo launchctl disable …`. Verified: log shows `kvm: listening on 47812` + `PC connected`. **Not yet verified across a reboot.**
 
-## 2026-11-14 changes (uncommitted)
+## 2026-11-14 changes
 - Mac `KVM.swift`: stale-connection fix (per-connection thread, keepalive, send timeout), push-return needs continuous push after a 0.6 s grace, lease 3 s, `tripEndedAt` stops failed trips re-learning `kvm.ipad`, bind failures logged, pointer speed scale `kvm.gain` (UserDefaults, live, set to 1.5; default 1).
 - PC `kvm.rs` (`kvm-pc`): lease 3 s, stricter `ipad_push` (slide reset, 400 ms dwell). Cause of the "drift left, then back to PC" bug was `ipad_push` firing on the bottom row.
 - PC `kvm.rs`: `show_viewers()` is called on edge entry (`enter_at`) and on every `leave`, so the Mac screen viewers come up fullscreen when you cross and minimize when you return (the hotkey already did this). Owner-tested.
 - PC `kvm.rs`: Raw Input (`WM_INPUT`, `raw_proc`) sends the mouse's raw counts instead of Windows-accelerated deltas (`raw: true` in `kvm.json`; `false` goes back to the old way). Mac `kvm.gain` = 1.0 felt right (owner: "perfect"). Mac also holds a `beginActivity` token (App Nap guard).
 - Measured: network ~1.4 ms to PC, no packet problems. Mac under memory pressure (15 GB used, 6 GB compressed) and Content Caching on.
 
-## 2026-11-15: latency findings (uncommitted)
+## 2026-11-15: latency findings
 - Lag is the screen stream, not input: with the MacBook screen the KVM feels great. Wired ping 1.7 ms; Wi-Fi is much worse (Mac avg 12 ms/spikes 91; PC→Mac 51/177), so stay wired.
 - 120 fps on the 2560x1440 felt same or worse; back to 60.
 - Timing probe (`timing display N` log lines): capture lag ~0, Mac encode was 9.5 ms. Low-latency rate control off (pref `enc.llrc` = false, overrides the viewer's `L`) gives ~7 ms and owner says it feels better. Bitrate has no effect; H.264 is slower (8.4 ms). ~7 ms looks like the hardware floor.
 - Next suspects: PC decode/present (~8 ms refresh wait at 60 Hz), `MovePacer` 6 ms.
 - Gotchas: after the PC app is killed the Mac keeps a stale video session, so restart the Mac app. Never round-trip `config.json` through PowerShell JSON cmdlets (corrupts UTF-8 `mac_name`); use `[IO.File]::ReadAllText/WriteAllText` with UTF-8 no BOM.
 
-## 2026-11-19: display identity + network picker (deployed and verified, uncommitted)
+## 2026-11-19: display identity + network picker (deployed and verified)
 - PC sends `label` (EDID model name from the registry, " 2"/" 3" for identical models) and `key` (stable monitor device path) in `layout` and `add`. Mac names the display "<label> (ScreenBridge)" and uses serial = FNV-1a(key), productID 0x1000, so each physical monitor keeps its arrangement whatever slot it sits in. Old PCs (no key) keep the slot-based identity. One-time re-arrange needed after the first run. `retina.N` pref is still per slot.
 - Mac menu "Network": Automatic or an active interface (`Net.swift`, pref `net.iface`). Sockets are pinned with `IP_BOUND_IF` (announce, control listener, KVM listener, video UDP). Picking one relaunches the Mac app. PC `kvm.json` host `"auto"` follows the discovered Mac IP (`kvm.rs` `resolve_host`); a fixed IP in `kvm.json` breaks when the Mac switches interface. No PC-side picker: Windows routes by destination.
 - Verified 2026-11-19: three displays named "C24F390 1/LG ULTRAGEAR/C24F390 2 (ScreenBridge)" with the same hashed serials across restarts; `net.iface` en0 (Wi-Fi) and en7 (Ethernet) each bound every socket to that IP and the PC reconnected KVM at the new IP. Not checked: the menu itself, the arrangement.
 - **Ghost displays:** if the built-in screen is asleep, macOS neither tears down nor creates virtual displays: the old ones linger and new ones are "refused". `caffeinate -u -t 2` wakes it and the ghosts vanish; then relaunch. Seen 2026-11-19 after leaving the Mac idle.
 
-## 2026-11-26: iPad jump fixed + configurable (deployed on both, uncommitted)
+## 2026-11-26: iPad jump fixed + configurable (deployed on both)
 - Cause of "PC→iPad stopped": Mac `kvm.ipad` had learned `left` of display 1 (between screens), so every `E` failed. Also the PC app was not running.
 - Mac: `Layout.edgeUnderCursor` ignores edges with a display beyond them (`Layout.free`); `startTrip` tries the learned edge (1 s), then each free edge, main display first (0.5 s each), and learns the one Universal Control takes (`kvm: iPad learned at …`).
 - PC: `kvm.json` `ipad_side` (bottom/top/left/right/off, default bottom) and `ipad_screen` (index as "PC n" in Layout, null = primary); Layout tab has "Jump to the iPad from" combos and draws the jump edge purple. Owner-tested 2026-11-26: bottom of main screen → iPad works. Other sides untested.
 
+## 2026-11-26: KVM toggles and 1000 Hz motion (deployed and owner-tested 2026-11-26, uncommitted; virtual HID has no linear accel, so `kvm.gain` fallback is live)
+- PC `kvm.json`: `edge_continuity` (true), `ipad_without_edge` (false), `screen_change` (true), `poll_ms` (1; 1/2/4 in Settings → Layout). `c` line has a 5th token (edge continuity); the Mac skips its return edge when it is `0`. With `screen_change` off, edge crossing/return/lease expiry leave the viewers alone; `switch()` (hotkey) always shows/minimizes them.
+- PC raw path: `raw_proc` reads atomics (`RAW_MODE`, `GAIN_BITS`, `POLL_MS`) and flushes per event at 1 ms (else every `poll_ms`); flusher is a 2–4 ms tail; `mouse_proc` returns at once on remote moves in raw mode (no `GetCursorPos`/re-park).
+- Mac `MovePacer`: caches `kvm.gain` (refreshed on in-app defaults changes; an external `defaults write` needs a relaunch); packets <5 ms apart are sent at once, slower ones are still spread over 2 ms ticks.
+- Mac gain: the Windows speed now goes into the virtual pointer's linear `accel` (`kvm.gain` = 1) when the virtual HID has `HIDUseLinearScalingMouseAcceleration`; else old path (`accel` 1, `kvm.gain` = speed). Log: `pointer: virtual HID linear=…`.
+- Caveat: the Razer mice deliver 125 Hz on the PC, so the per-event path only helps once the source is faster.
+
+## 2026-11-26: hardening from a code review (deployed and live-checked 2026-11-26, uncommitted)
+- Mac `Screen.swift`: the viewer's `L` repeat no longer rebuilds the encoder every 2 s (pref `enc.llrc` applied in `handle`, LLRC ignored for software codecs); encode-failure count reset moved onto the encoder queue.
+- Mac `KVM.swift`: also accepts the PC IP the display agent approved (`Agent.activePCIP`); input right after `e` is kept; moves dropped while an iPad trip probes; `end()` stops the trip timer and resets `MovePacer`; reader-exit disconnect only for the current fd.
+- Mac `Agent.swift` (`Session` write-after-close), `Clipboard.swift` (decode off main, `KVMFILES` length/count checks), `Gestures.swift` (middle-button release honoured in ignored apps).
+- Helper: refuses peers that are not ScreenBridge signed by the helper's own team (`LOCAL_PEERTOKEN` + `SecCodeCheckValidity`; tested: dev-signed accepted, other identifier or ad-hoc refused); releases all keys when the driver connects; fixed uninitialised `uid` and line-size check.
+- PC `kvm.rs`: socket lock no longer held during writes (2 s write timeout); 12 MB line cap; new hooks installed before old ones are removed (the 2 s rehook while remote stays, to keep ahead of Synergy); `leave()` sends `r` and resets wheel state; checked math in `dib_to_png`/`unpack_files`; header fixed. `config.rs`/`kvm.rs` defaults: `low_latency_rc` false, KVM host `"auto"` (existing config files keep their values).
+
 ## Known weak spots (start the bug hunt here)
 0. Mac wired adapter `en11` is a USB 10/100 LAN dongle (100 Mbit max, not a cable fault). A gigabit adapter would help video and jitter.
-1. `KVM.serve()` loops on `listenSocket()` failure with `sleep(5)` and logs nothing. Hard to diagnose (see incident).
+1. ~~`KVM.serve()` logs nothing on bind failure~~ Bind failures are logged since 2026-11-14.
 2. **Stuttering** the owner perceives on the PC viewer is unresolved. Measured: Google Drive paused cut lost packets 66→13 and max encode 94→69 ms, but owner says it feels the same. Mac load ~9 on 8 cores (WindowServer, Chrome, Claude app, a computer-use service). Frame-arrival jitter and presentation cadence were never measured. Real VRR was shelved; idle-display fps cap was dropped (capture already sends ~1 fps when idle).
 3. Saved iPad position (`kvm.ipad` in UserDefaults: display id, edge, fraction) goes stale because display ids change on restart. `startTrip` falls back to the main display and re-saves; check other readers of that key. **Seen 2026-11-05:** the saved edge was `right` (wrong) so PC→iPad trips failed ("Universal Control didn't take over"); using Mac→iPad once re-learned `bottom` and the PC jump worked. `ucChanged` learns the edge from wherever the cursor is when Universal Control engages, so one odd crossing can poison it. **Mitigated 2026-11-26** (free edges only, trip fallback).
-4. `ipad_push` (PC `kvm.rs`): fires after ≥8 mouse events over ≥150 ms with gaps ≤250 ms on the bottom row. Heuristic; could misfire on taskbar interaction or miss on a high-DPI/clamped hook.
+4. `ipad_push` (PC `kvm.rs`): fires after ≥8 mouse events over ≥400 ms with gaps ≤250 ms on the bottom row. Heuristic; could misfire on taskbar interaction or miss on a high-DPI/clamped hook.
 5. `startTrip` timer (10 ms ticks, up to 1.5 s) stops on the next tick after Universal Control takes over; may send a few extra `m 0 6`. Races between `ucChanged`, `end()` and the timer are plausible.
-6. Protocol is plain TCP, restricted only by source IP (`kvm.pcAddress`, default `192.168.1.97`). No auth/encryption.
+6. Protocol is plain TCP, restricted only by source IP (`kvm.pcAddress`, default `192.168.1.97`, or the PC the display agent approved). No auth/encryption. The helper socket checks the peer's code signature (2026-11-26).
 7. Log noise: `announce failed: Network is unreachable / Can't assign requested address` (every minute during network loss); `PrioritizeEncodingSpeedOverQuality rejected (-12900)` on every start.
-8. ~~Docs pre-date the KVM~~ Fixed 2026-11-26. Left: PC `kvm.rs` header still says it drives "the Mac's vhid-bridge daemon" / "Port of KvmBridge.cs".
+8. ~~Docs pre-date the KVM~~ Fixed 2026-11-26, including the PC `kvm.rs` header.
 9. Two `Karabiner-Core-Service` processes were seen (pids from boot and from the user session) while Karabiner-Elements is still installed; not investigated.
 10. Lock/sleep/wake paths untested (owner won't test them). Lease/heartbeat (1 s) is the only protection.
 
@@ -62,7 +77,7 @@ Synergy (service + tray + a client connected to the PC), Hammerspoon, LinearMous
 macOS 27.3 (Darwin 27.3.0), Apple Silicon. Karabiner DriverKit VirtualHIDDevice 1.8.0 `[activated enabled]`. Helper `screenbridge-hid` running as root (label `com.matiasvivancob.screenbridge.hid`). Signed with an Apple Development identity, so TCC permissions stick.
 PC was unreachable over ssh (no route to host) when this file was written; PC-side facts come from the last successful check.
 
-## 2026-11-19: mouse tooling (deployed on both machines, uncommitted)
+## 2026-11-19: mouse tooling (deployed on both machines)
 - PC: raw input only feeds `ACC` when `cfg.raw` (before, non-raw mode summed raw counts + accelerated deltas); `--mouse-profile` capture (task `sbprofile`); cached `P <json>` after `e`; `mouse,…` rows in `bench.csv` while `bench.txt` exists (off since 2026-11-26).
 - Mac: `MouseBench` (pref `kvm.bench`) logs per-second `mouse bench:` lines + `~/Library/Logs/ScreenBridge-mouse.csv` (off since 2026-11-26); `P` → `kvm.pcMouse`, `kvm.gain`, virtual-pointer profile via `pointerProfile(fromWindows:)`. See docs/MOUSE.md.
 - Profiles captured (Naga Trinity and Naga Pro, different USB hubs/root hubs, Synapse at 500 and 1000 Hz, with and without 1 ms timers): **always 125 events/s, gap median 8.1 ms**. Mac bench p50 8.3 ms matches. The skipping is the PC delivering 125 Hz (Synapse 4 / Razer driver / USB path), not the app or the network. Open: why; see TODO.

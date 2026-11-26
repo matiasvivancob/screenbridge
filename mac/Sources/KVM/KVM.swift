@@ -5,11 +5,14 @@
 // TCP line protocol on port 47812, from the configured PC address only:
 //   PC -> Mac  m dx dy | b n 0|1 | w v h | k usage 0|1 | C usage 0|1 | r   input (only during a session)
 //              P <json> cached Windows mouse profile (speed, precision, x/y curves, raw, gain, stats)
-//              e <f>   session start, PC cursor crossed at fraction f of the linked Mac edge
-//              l       PC took input back      h   heartbeat (echoed); 1 s without data ends the session
+//              e <f> [display x y]   session start, PC cursor crossed at fraction f of the linked Mac edge; with
+//                      display x y (computer-switch hotkey) it lands on that ScreenBridge display at fraction x,y
+//              l       PC took input back      h   heartbeat (echoed); 3 s (KVM.lease) without data ends the session
+//              R       restart the Mac app (the PC's "Restart ScreenBridge")
 //              E <f>   iPad trip: PC pushed its iPad edge (kvm.json ipad_side/ipad_screen) at fraction f; carried
 //                      through the Mac to the iPad and returns to the PC (X) when Universal Control hands it back
-//              c <edge> <a> <b> <clip>   PC-facing Mac edge, linked range [a,b] of it, clipboard on/off
+//              c <edge> <a> <b> <clip> [<edgecont>]   PC-facing Mac edge, linked range [a,b] of it, clipboard on/off,
+//                                        edge continuity on/off (default 1)
 //              La id,x,y;...             move Mac displays (main stays at its origin)
 //              t <base64>                clipboard: UTF-8 text, PNG, or a KVMFILES container
 //   Mac -> PC  x <f>   cursor pushed through the linked edge at f: return to the PC
@@ -17,6 +20,9 @@
 //              g x,y,w,h,id;...          Mac displays (points), on connect and on change
 //              Li id edge f              where the iPad is (learned when Universal Control takes over)
 //              t <base64>                clipboard
+//              R       restart the PC app (Mac menu "Restart ScreenBridge (Mac and PC)")
+// Input that follows an "e" before the main queue handles it is kept; pointer moves are dropped while an iPad trip
+// is still probing for the edge (the probe drives the pointer itself).
 // Fractions are of the bounding box of all Mac displays.
 
 import AppKit
@@ -29,10 +35,12 @@ final class KVM {
     static let pushWindow = 0.25   // pushing must be continuous: a pause this long forgets it
     static let lease = 3.0         // seconds without data from the PC before the Mac takes the input back
 
-    struct Link { var edge = "top", a = 0.0, b = 0.53, clip = false }
+    struct Link { var edge = "top", a = 0.0, b = 0.53, clip = false, edgeContinuity = true }
 
     var onChange: (() -> Void)?
     private(set) var connected = false
+    /// IP of the PC the display agent has approved; accepted as well as `pcAddress`. Called on the socket thread.
+    var approvedIP: (() -> String?)?
     var pcAddress: String {
         get { UserDefaults.standard.string(forKey: "kvm.pcAddress") ?? "192.168.1.97" }
         set { UserDefaults.standard.set(newValue, forKey: "kvm.pcAddress") }
@@ -41,6 +49,8 @@ final class KVM {
     // Shared with the socket thread.
     private let lock = NSLock()
     private var _onMac = false
+    private var entering = false  // an "e" is queued for the main thread: keep the input that follows it
+    private var probing = false   // iPad trip searching for the edge: drop PC pointer moves
     private var lastRx = Date.distantPast
     private var onMac: Bool {
         get { lock.withLock { _onMac } }
@@ -105,7 +115,8 @@ final class KVM {
             let c = withUnsafeMutablePointer(to: &pa) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { accept(lfd, $0, &pl) } }
             if c < 0 { continue }
             var allowed = in_addr()
-            if inet_pton(AF_INET, pcAddress, &allowed) != 1 || pa.sin_addr.s_addr != allowed.s_addr {
+            let ok = [pcAddress, approvedIP?()].compactMap { $0 }.contains { inet_pton(AF_INET, $0, &allowed) == 1 && pa.sin_addr.s_addr == allowed.s_addr }
+            if !ok {
                 close(c)
                 continue
             }
@@ -122,8 +133,8 @@ final class KVM {
             DispatchQueue.main.async { self.didConnect() }
             Thread.detachNewThread { [self] in
                 read(c)
-                wq.sync { if fd == c { close(fd); fd = -1 } }
-                DispatchQueue.main.async { if self.fd < 0 { self.didDisconnect() } }
+                let gone = wq.sync { () -> Bool in if fd == c { close(fd); fd = -1; return true }; return false }
+                if gone { DispatchQueue.main.async { self.didDisconnect() } }
             }
         }
     }
@@ -164,7 +175,7 @@ final class KVM {
                 guard let op = cmd.first else { continue }
                 switch op {
                 case "m", "b", "w", "k", "C", "r":
-                    guard onMac else { continue }
+                    guard lock.withLock({ (_onMac || entering) && !(op == "m" && probing) }) else { continue }
                     if op == "m" {
                         let p = cmd.split(separator: " ")
                         if p.count == 3, let x = Int(p[1]), let y = Int(p[2]), (-10000...10000).contains(x), (-10000...10000).contains(y) {
@@ -179,6 +190,7 @@ final class KVM {
                 case "h":
                     write("h")
                 default:
+                    if op == "e" { lock.withLock { entering = true } }
                     if mx != 0 || my != 0 { pacer.add(mx, my); mx = 0; my = 0 }
                     flush()
                     DispatchQueue.main.async { self.handle(cmd) }
@@ -237,6 +249,7 @@ final class KVM {
             // e f [display x y]: crossed at fraction f of the edge, or (computer-switch hotkey) landed on the PC's
             // viewer for that ScreenBridge display at fraction x, y of it.
             let p = arg.split(separator: " ").compactMap { Double($0) }
+            lock.withLock { entering = false }
             guard let f = p.first, (0...1).contains(f), !onMac else { return }
             onMac = true
             push = 0
@@ -257,9 +270,10 @@ final class KVM {
             end("PC took input back")
         case "c":
             let p = arg.split(separator: " ")
-            guard p.count == 4, ["top", "bottom", "left", "right"].contains(String(p[0])),
+            guard p.count >= 4, ["top", "bottom", "left", "right"].contains(String(p[0])),
                   let a = Double(p[1]), let b = Double(p[2]), 0 <= a, a <= b, b <= 1 else { return }
-            link = Link(edge: String(p[0]), a: a, b: b, clip: p[3] == "1")
+            let edgeOn = p.count >= 5 ? p[4] == "1" : true  // 5th token: edge continuity (older PCs omit it)
+            link = Link(edge: String(p[0]), a: a, b: b, clip: p[3] == "1", edgeContinuity: edgeOn)
         case "La":
             Layout.arrange(arg)
             DispatchQueue.main.asyncAfter(deadline: .now() + 1) { self.sendGeometry() }  // macOS may adjust it
@@ -299,6 +313,7 @@ final class KVM {
         }
         onMac = true
         trip = true
+        lock.withLock { probing = true }
         push = 0
         HID.shared.send("r")
         onChange?()
@@ -322,7 +337,7 @@ final class KVM {
         }
         next()
         tripTimer = Timer.scheduledTimer(withTimeInterval: 0.01, repeats: true) { [weak self] t in
-            guard let self else { return t.invalidate() }
+            guard let self, self.trip else { return t.invalidate() }
             ticks += 1
             if self.ucRemote {
                 t.invalidate()
@@ -351,7 +366,10 @@ final class KVM {
         onMac = false
         if trip { tripEndedAt = Date() }
         trip = false
+        lock.withLock { probing = false }
         tripTimer?.invalidate()
+        tripTimer = nil
+        pacer.reset()
         HID.shared.send("r")
         log("kvm: session end: \(why)")
         onChange?()
@@ -379,6 +397,7 @@ final class KVM {
         let remote = st & 2 != 0
         guard remote != ucRemote else { return }
         ucRemote = remote
+        if remote { lock.withLock { probing = false } }
         // The pointer just went to the iPad: the Mac cursor is sitting on the edge it left through.
         if !remote && trip {
             write("X")
@@ -417,7 +436,7 @@ final class KVM {
 
     // Pushing the linked edge for a few points (no buttons held) sends the cursor back.
     private func moved(_ e: CGEvent) {
-        guard onMac, !ucRemote, !trip else { return }
+        guard onMac, !ucRemote, !trip, link.edgeContinuity else { return }
         let p = e.location, d = Layout.desktop()
         let dx = e.getDoubleValueField(.mouseEventDeltaX), dy = e.getDoubleValueField(.mouseEventDeltaY)
         var amount = 0.0, g = 0.0
@@ -466,21 +485,46 @@ final class MovePacer {
     }
 
     private var rx = 0.0, ry = 0.0, last = 0.0
+    // Speed scale `kvm.gain` (default 1), cached; refreshed when this app changes its defaults.
+    private var gain = 1.0
+    private var gainObserver: NSObjectProtocol?
+
+    init() {
+        gain = Self.readGain()
+        gainObserver = NotificationCenter.default.addObserver(forName: UserDefaults.didChangeNotification, object: nil, queue: nil) { [weak self] _ in
+            let g = Self.readGain()
+            self?.q.async { self?.gain = g }
+        }
+    }
+
+    private static func readGain() -> Double { UserDefaults.standard.object(forKey: "kvm.gain") as? Double ?? 1 }
 
     func add(_ dx: Int, _ dy: Int) {
-        // Speed scale: `defaults write com.matiasvivancob.screenbridge kvm.gain 1.5` (read live, default 1).
-        let g = UserDefaults.standard.object(forKey: "kvm.gain") as? Double ?? 1
         let now = ProcessInfo.processInfo.systemUptime
         q.async { [self] in
-            rx += Double(dx) * g; ry += Double(dy) * g
+            rx += Double(dx) * gain; ry += Double(dy) * gain
             let ix = Int(rx.rounded(.towardZero)), iy = Int(ry.rounded(.towardZero))
             rx -= Double(ix); ry -= Double(iy)
+            let dt = now - last; last = now
+            if dt < 0.005 {
+                // Fast source (500-1000 Hz): send at once, with anything still being spread.
+                let sx = x + ix, sy = y + iy
+                x = 0; y = 0; ticks = 0
+                if running { running = false; timer.suspend() }
+                if sx != 0 || sy != 0 { submit(sx, sy) }
+                return
+            }
             // Spread over the arrival gap (2 ms ticks, at most 8 ms): a 125 Hz mouse sends every 8 ms,
             // and a fixed 6 ms spread left a 2 ms stall per packet.
-            ticks = min(max(Int(((now - last) * 500).rounded()), 1), 4); last = now
+            ticks = min(max(Int((dt * 500).rounded()), 1), 4)
             x += ix; y += iy
             if !running { running = true; timer.resume() }
         }
+    }
+
+    /// Drops queued motion (session end), so nothing leaks into the next session.
+    func reset() {
+        q.async { [self] in x = 0; y = 0; rx = 0; ry = 0; ticks = 0 }
     }
 
     /// Sends everything queued now (before a button or key, so order is kept).

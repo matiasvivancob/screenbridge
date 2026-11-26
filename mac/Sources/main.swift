@@ -25,6 +25,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if !CGPreflightScreenCaptureAccess() { CGRequestScreenCaptureAccess() }
         agent.start()
         kvm.displayFor = { [weak self] in self?.agent.displayID(forIndex: $0) }
+        kvm.approvedIP = { [weak self] in self?.agent.activePCIP }
         kvm.onRestart = { Self.relaunch() }
         kvm.start()
         pointer.start()

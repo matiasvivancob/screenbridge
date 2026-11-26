@@ -80,8 +80,10 @@ final class Gestures {
         case .scrollWheel:
             return wheel(e)
         case .otherMouseDown, .otherMouseUp, .otherMouseDragged:
-            guard hardware(e), !Self.ignored.contains(front) else { return false }
-            switch e.getIntegerValueField(.mouseEventButtonNumber) {
+            let button = e.getIntegerValueField(.mouseEventButtonNumber)
+            // A middle-drag that began elsewhere still gets its release if the app under it changed.
+            guard hardware(e), !Self.ignored.contains(front) || (type == .otherMouseUp && button == 2 && mid != nil) else { return false }
+            switch button {
             case 2: return middle(type, e)
             case 3, 4: return type != .otherMouseDragged && side(type, e)
             default: return false

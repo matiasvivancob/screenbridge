@@ -25,6 +25,10 @@ final class Agent {
 
     let name = Host.current().localizedName ?? "Mac"
     private var session: Session?
+    private let ipLock = NSLock()
+    private var _pcIP: String?
+    /// IP of the approved PC (any thread): the KVM accepts it too.
+    var activePCIP: String? { ipLock.withLock { _pcIP } }
 
     func displayID(forIndex i: Int) -> CGDirectDisplayID? { session?.screens[i]?.display.displayID }
     private var cursorShape: CursorShape?
@@ -155,6 +159,7 @@ final class Agent {
     fileprivate func activate(_ s: Session) {
         if let old = session, old !== s { old.end(reason: "Another PC connected", tellPC: false) }
         session = s
+        ipLock.withLock { _pcIP = s.ip }
         updateCursorWatcher()
         updateAwake()
     }
@@ -177,6 +182,7 @@ final class Agent {
     fileprivate func ended(_ s: Session, reason: String) {
         if session === s {
             session = nil
+            ipLock.withLock { _pcIP = nil }
             updateCursorWatcher()
             updateAwake()
             onStatus?(reason, false)
@@ -209,6 +215,7 @@ final class Session {
     var watchdog: Timer?
     var ended = false
     let writeLock = NSLock()
+    private var closed = false  // under writeLock: no send on a closed (maybe reused) fd
 
     init(fd: Int32, ip: String, agent: Agent) {
         self.fd = fd
@@ -218,9 +225,9 @@ final class Session {
 
     func send(_ o: [String: Any]) {
         let b = json(o)
-        writeLock.lock()
-        _ = b.withUnsafeBytes { Darwin.send(fd, $0.baseAddress, b.count, 0) }
-        writeLock.unlock()
+        writeLock.withLock {
+            if !closed { _ = b.withUnsafeBytes { Darwin.send(fd, $0.baseAddress, b.count, 0) } }
+        }
     }
 
     /// Reads newline-delimited JSON until the socket closes (runs on its own thread).
@@ -371,8 +378,7 @@ final class Session {
         watchdog?.invalidate()
         for s in screens.values { s.stop() }
         screens = [:] // releasing the Screens removes the virtual displays
-        shutdown(fd, SHUT_RDWR)
-        close(fd)
+        writeLock.withLock { closed = true; shutdown(fd, SHUT_RDWR); close(fd) }
         agent.ended(self, reason: reason)
     }
 }

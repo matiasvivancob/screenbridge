@@ -42,9 +42,13 @@ func applyWindowsMouse(_ json: String) {
     let prefs = UserDefaults.standard
     if prefs.string(forKey: "kvm.pcMouse") != json { log("kvm: PC mouse \(safeJSON)") }
     prefs.set(json, forKey: "kvm.pcMouse")
-    prefs.set(mapped.gain, forKey: "kvm.gain")
     DispatchQueue.main.async {  // Pointer reads profiles on main
-        Pointer.profiles[0x16C0_27DA] = mapped.profile
+        // Linear virtual pointer: macOS scales by `accel` (no rounding in MovePacer); otherwise MovePacer scales.
+        let linear = Pointer.virtualSupportsLinear != false
+        var profile = mapped.profile
+        if linear { profile.accel = min(mapped.gain, 40) }
+        prefs.set(linear ? 1.0 : mapped.gain, forKey: "kvm.gain")
+        Pointer.profiles[0x16C0_27DA] = profile
         NotificationCenter.default.post(name: Notification.Name("WindowsMouseProfile"), object: nil)
     }
 }

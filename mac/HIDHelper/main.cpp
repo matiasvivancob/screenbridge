@@ -3,7 +3,8 @@
 // them to the iPad. Everything else (network, session, clipboard) lives in the app.
 //
 // Listens on a unix stream socket; only the logged-in console user may connect, one at a
-// time. Commands, one per line:
+// time, and only from ScreenBridge itself (code signature: identifier
+// com.matiasvivancob.screenbridge, same team as this helper). Commands, one per line:
 //   m <dx> <dy>        relative pointer move
 //   b <1-5> <0|1>      button up/down
 //   w <v> <h>          wheel ticks
@@ -13,6 +14,7 @@
 // A disconnect releases everything.
 #include <pqrs/karabiner/driverkit/virtual_hid_device_driver.hpp>
 #include <pqrs/karabiner/driverkit/virtual_hid_device_service.hpp>
+#include <Security/Security.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -108,6 +110,50 @@ static void apply(const std::string& s) {
   }
 }
 
+// Code requirement for the peer: ScreenBridge signed by this helper's own team. An ad-hoc
+// signed helper has no team, so only the identifier is checked (logged once).
+static SecRequirementRef peer_requirement() {
+  std::string req = "identifier \"com.matiasvivancob.screenbridge\"";
+  SecCodeRef self = nullptr;
+  SecStaticCodeRef st = nullptr;
+  CFDictionaryRef info = nullptr;
+  if (SecCodeCopySelf(kSecCSDefaultFlags, &self) == errSecSuccess &&
+      SecCodeCopyStaticCode(self, kSecCSDefaultFlags, &st) == errSecSuccess &&
+      SecCodeCopySigningInformation(st, kSecCSSigningInformation, &info) == errSecSuccess) {
+    auto team = (CFStringRef)CFDictionaryGetValue(info, kSecCodeInfoTeamIdentifier);
+    char t[64];
+    if (team && CFStringGetCString(team, t, sizeof(t), kCFStringEncodingUTF8))
+      req += std::string(" and anchor apple generic and certificate leaf[subject.OU] = \"") + t + "\"";
+  }
+  if (info) CFRelease(info);
+  if (st) CFRelease(st);
+  if (self) CFRelease(self);
+  if (req.find("anchor") == std::string::npos) std::cerr << "warning: helper has no team id; peer check is identifier-only\n";
+  CFStringRef s = CFStringCreateWithCString(nullptr, req.c_str(), kCFStringEncodingUTF8);
+  SecRequirementRef r = nullptr;
+  if (SecRequirementCreateWithString(s, kSecCSDefaultFlags, &r) != errSecSuccess) r = nullptr;
+  CFRelease(s);
+  return r;
+}
+
+// True when the process on the other end of fd satisfies the requirement.
+static bool signed_peer(int fd, SecRequirementRef req) {
+  audit_token_t tok;
+  socklen_t len = sizeof(tok);
+  if (!req || getsockopt(fd, SOL_LOCAL, LOCAL_PEERTOKEN, &tok, &len) != 0) return false;
+  CFDataRef d = CFDataCreate(nullptr, (const UInt8*)&tok, sizeof(tok));
+  const void* k[] = {kSecGuestAttributeAudit};
+  const void* v[] = {d};
+  CFDictionaryRef attrs = CFDictionaryCreate(nullptr, k, v, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+  SecCodeRef code = nullptr;
+  bool ok = SecCodeCopyGuestWithAttributes(nullptr, attrs, kSecCSDefaultFlags, &code) == errSecSuccess &&
+            SecCodeCheckValidity(code, kSecCSDefaultFlags, req) == errSecSuccess;
+  if (code) CFRelease(code);
+  CFRelease(attrs);
+  CFRelease(d);
+  return ok;
+}
+
 // The user at the login window / console; root (0) when nobody is logged in.
 static uid_t console_uid() {
   struct stat st;
@@ -126,6 +172,7 @@ int main() {
         pqrs::hid::vendor_id::value_t(0x05ac), pqrs::hid::product_id::value_t(0x0250), pqrs::hid::country_code::us);
     c->async_virtual_hid_keyboard_initialize(p);
     c->async_virtual_hid_pointing_initialize();
+    release_all();  // after a driver restart: forget held keys/buttons
   });
   c->connect_failed.connect([](auto&& e) { std::cerr << "connect_failed " << e << "\n"; });
   c->error_occurred.connect([](auto&& e) { std::cerr << "error " << e << "\n"; });
@@ -143,6 +190,7 @@ int main() {
   // Anyone may connect; the peer uid check below decides who is served.
   chmod(sock_path, 0666);
 
+  SecRequirementRef req = peer_requirement();
   int cfd = -1;
   std::string line;
   static char buf[16384];
@@ -151,10 +199,13 @@ int main() {
     if (poll(p, cfd >= 0 ? 2 : 1, -1) <= 0) continue;
     if (p[0].revents & POLLIN) {
       int fd = accept(lfd, nullptr, nullptr);
-      uid_t u;
+      uid_t u = (uid_t)-1;
       gid_t g;
       if (fd >= 0 && (getpeereid(fd, &u, &g) != 0 || u == 0 || u != console_uid())) {
         std::cerr << "refused uid " << u << "\n";
+        close(fd);
+      } else if (fd >= 0 && !signed_peer(fd, req)) {
+        std::cerr << "refused: peer is not ScreenBridge (code signature)\n";
         close(fd);
       } else if (fd >= 0) {
         if (cfd >= 0) close(cfd);
@@ -168,7 +219,8 @@ int main() {
     }
     if (cfd >= 0 && (p[1].revents & (POLLIN | POLLHUP | POLLERR))) {
       ssize_t n = recv(cfd, buf, sizeof(buf), 0);
-      if (n <= 0 || line.size() > 4096) {
+      // A burst of complete lines may exceed 4096; only an unterminated line that long is refused.
+      if (n <= 0 || line.size() + (size_t)n > 4096 + sizeof(buf)) {
         std::cerr << "app disconnected\n";
         close(cfd);
         cfd = -1;
