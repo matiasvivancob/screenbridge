@@ -4,7 +4,7 @@ Last updated: 2026-11-26. Update this whenever state changes.
 
 ## Git state
 - Mac, branch `unified`: HEAD "KVM: mouse profile and bench, adaptive pacer, iPad trip fallback". Clean.
-- PC (`D:\Github\screenbridge`, branch `kvm-pc`): HEAD `2cdb740` "KVM: configurable iPad jump edge, mouse profile, raw-input fix". Untracked helper files there: `docs/trailer-script.md`, `windows/bench-run.cmd`, `bench-run.vbs`, `ev.ps1`, `mons.ps1`, `mons.txt`, `shot.png`, `shot.ps1`, `usb.ps1`, `usb2.ps1`. (`bench-run.*` are needed by the `sbrun` scheduled task.)
+- PC (`D:\Github\screenbridge`, branch `kvm-pc`): HEAD `2cdb740` "KVM: configurable iPad jump edge, mouse profile, raw-input fix". Untracked there: `docs/trailer-script.md`, `windows/bench-run.cmd`, `bench-run.vbs`. (`bench-run.*` are needed by the `sbrun` scheduled task.)
 - Nothing pushed anywhere. The two branches are unmerged.
 
 ## Works (owner-tested)
@@ -63,10 +63,9 @@ macOS 27.3 (Darwin 27.3.0), Apple Silicon. Karabiner DriverKit VirtualHIDDevice 
 PC was unreachable over ssh (no route to host) when this file was written; PC-side facts come from the last successful check.
 
 ## 2026-11-19: mouse tooling (deployed on both machines, uncommitted)
-- PC: raw input only feeds `ACC` when `cfg.raw` (before, non-raw mode summed raw counts + accelerated deltas); `--mouse-profile` capture (task `sbprofile`); cached `P <json>` after `e`; `mouse,…` rows in `bench.csv` while `bench.txt` exists (on now).
-- Mac: `MouseBench` (pref `kvm.bench`, on now) logs per-second `mouse bench:` lines + `~/Library/Logs/ScreenBridge-mouse.csv`; `P` → `kvm.pcMouse`, `kvm.gain`, virtual-pointer profile via `pointerProfile(fromWindows:)`. See docs/MOUSE.md.
+- PC: raw input only feeds `ACC` when `cfg.raw` (before, non-raw mode summed raw counts + accelerated deltas); `--mouse-profile` capture (task `sbprofile`); cached `P <json>` after `e`; `mouse,…` rows in `bench.csv` while `bench.txt` exists (off since 2026-11-26).
+- Mac: `MouseBench` (pref `kvm.bench`, on now) logs per-second `mouse bench:` lines + `~/Library/Logs/ScreenBridge-mouse.csv` (off since 2026-11-26); `P` → `kvm.pcMouse`, `kvm.gain`, virtual-pointer profile via `pointerProfile(fromWindows:)`. See docs/MOUSE.md.
 - Profiles captured (Naga Trinity and Naga Pro, different USB hubs/root hubs, Synapse at 500 and 1000 Hz, with and without 1 ms timers): **always 125 events/s, gap median 8.1 ms**. Mac bench p50 8.3 ms matches. The skipping is the PC delivering 125 Hz (Synapse 4 / Razer driver / USB path), not the app or the network. Open: why; see TODO.
 - PC profile stats now include `gap_p10_ms` and `devices` (raw-input device path + count); capture and remote flush loop opt out of Win11 timer coalescing (`precise_timers()`; no effect on the cadence).
 - Mac `MovePacer` spreads each delta over the measured arrival gap (1–4 × 2 ms) instead of fixed 3 ticks (installed; owner: "feels better"). `P` applied on crossing: `kvm: PC mouse … speed 10, precision`, `kvm.gain` = 2.03.
 - 17:56 crossing: Mac bench showed ~236 events/s, gap p50 4.1 ms, 0 skips (250 Hz, up from 125). Unknown which mouse/setting caused the change; recapture on the PC to tie it to a device.
-- PC untracked helpers to remove later: `windows/usb.ps1`, `windows/usb2.ps1`.

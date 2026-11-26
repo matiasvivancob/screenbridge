@@ -28,7 +28,7 @@ Ordered roughly by value. Tick or delete items as they finish and mirror the res
 - [ ] Commit the five agent docs (needs owner OK).
 - [ ] Merge or reconcile `kvm-pc` and `unified`; decide what goes to `main`. Don't push without asking.
 - [ ] Update memory `screenbridge_app.md` (display settings and benchmarks, pacing, LAN ssh note, port clash, log paths, `bench.txt`, iPad trip protocol, display ids change on restart).
-- [ ] Remove untracked helper files on the PC (keep `bench-run.*` while `sbrun` uses them).
+- [x] Remove untracked helper files on the PC (done 2026-11-26; `bench-run.*` kept for `sbrun`, `docs/trailer-script.md` left alone).
 
 ## Plan phases still open
 - [ ] Phase 4: SwiftUI settings window (Displays, KVM, Mouse per device, Gestures, Clipboard) and merged menu bar.
@@ -42,5 +42,5 @@ Ordered roughly by value. Tick or delete items as they finish and mirror the res
 - [x] Capture profiles: both Razer mice report 125 Hz on the PC (see `docs/MOUSE.md`). Skipping originates there.
 - [ ] Find why Windows delivers 125 Hz: in Synapse read each mouse's polling rate and toggle 500→1000; try a non-Razer mouse or a direct motherboard port; stop Razer services for a test capture (needs owner OK); browser mouse-rate checker as an independent measurement.
 - [ ] Cross once so `P` applies; check `kvm: PC mouse` in the Mac log (expect `kvm.gain ≈ 2.03`) and whether travel matches Windows; compare `mouse bench:` skips before/after the adaptive pacer.
-- [ ] Turn both benches off afterwards (`defaults write com.matiasvivancob.screenbridge kvm.bench -bool false`, delete PC `bench.txt`).
+- [x] Turn both benches off afterwards (`defaults write com.matiasvivancob.screenbridge kvm.bench -bool false`, delete PC `bench.txt`).
 - [ ] Exact per-event timing attribution remains distinct from next-motion-write/next-pacer-submission probes.
