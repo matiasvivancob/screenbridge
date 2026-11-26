@@ -15,7 +15,7 @@ Ordered roughly by value. Tick or delete items as they finish and mirror the res
 ## KVM toggles / 1000 Hz (STATUS.md, 2026-11-26)
 - [x] Deployed both (2026-11-26). Virtual HID reports `linear=false`, so the `kvm.gain` fallback is used; speed unchanged.
 - [x] Owner-tested OK (2026-11-26): edge continuity off (hotkey only), Keep iPad edge jump, screen change off, 500/250 Hz.
-- [ ] Commit after owner review.
+- [x] Committed: Mac `406b9e2` (unified), PC `3adec13` (kvm-pc). Not pushed.
 
 ## Known issues to fix
 - Display identity + network picker are deployed (STATUS.md). Left: owner arranges the displays once, checks the Network menu, then commit. PC `kvm.json` host must stay `"auto"`.

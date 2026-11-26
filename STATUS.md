@@ -5,7 +5,7 @@ Last updated: 2026-11-26. Update this whenever state changes.
 ## Git state
 - Mac, branch `unified`: HEAD "Docs: describe the unified KVM and iPad jump". Clean.
 - PC (`D:\Github\screenbridge`, branch `kvm-pc`): HEAD `2cdb740` "KVM: configurable iPad jump edge, mouse profile, raw-input fix". Untracked there: `docs/trailer-script.md`, `windows/bench-run.cmd`, `bench-run.vbs`. (`bench-run.*` are needed by the `sbrun` scheduled task.)
-- Uncommitted on both: the 2026-11-26 hardening fixes and the KVM toggles / 1000 Hz work (sections below).
+- Committed 2026-11-26, not pushed: Mac `unified` 406b9e2, PC `kvm-pc` 3adec13 (hardening + KVM toggles / 1000 Hz).
 - Nothing pushed anywhere. The two branches are unmerged.
 
 ## Works (owner-tested)
@@ -43,7 +43,7 @@ Mouse/keyboard/iPad dead, screens fine, even after reboot. Cause: old LaunchDaem
 - Mac: `Layout.edgeUnderCursor` ignores edges with a display beyond them (`Layout.free`); `startTrip` tries the learned edge (1 s), then each free edge, main display first (0.5 s each), and learns the one Universal Control takes (`kvm: iPad learned at …`).
 - PC: `kvm.json` `ipad_side` (bottom/top/left/right/off, default bottom) and `ipad_screen` (index as "PC n" in Layout, null = primary); Layout tab has "Jump to the iPad from" combos and draws the jump edge purple. Owner-tested 2026-11-26: bottom of main screen → iPad works. Other sides untested.
 
-## 2026-11-26: KVM toggles and 1000 Hz motion (deployed and owner-tested 2026-11-26, uncommitted; virtual HID has no linear accel, so `kvm.gain` fallback is live)
+## 2026-11-26: KVM toggles and 1000 Hz motion (deployed and owner-tested 2026-11-26; virtual HID has no linear accel, so `kvm.gain` fallback is live)
 - PC `kvm.json`: `edge_continuity` (true), `ipad_without_edge` (false), `screen_change` (true), `poll_ms` (1; 1/2/4 in Settings → Layout). `c` line has a 5th token (edge continuity); the Mac skips its return edge when it is `0`. With `screen_change` off, edge crossing/return/lease expiry leave the viewers alone; `switch()` (hotkey) always shows/minimizes them.
 - PC raw path: `raw_proc` reads atomics (`RAW_MODE`, `GAIN_BITS`, `POLL_MS`) and flushes per event at 1 ms (else every `poll_ms`); flusher is a 2–4 ms tail; `mouse_proc` returns at once on remote moves in raw mode (no `GetCursorPos`/re-park).
 - Mac `MovePacer`: caches `kvm.gain` (refreshed on in-app defaults changes; an external `defaults write` needs a relaunch); packets <5 ms apart are sent at once, slower ones are still spread over 2 ms ticks.
