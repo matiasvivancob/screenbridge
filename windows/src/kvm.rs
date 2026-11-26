@@ -7,7 +7,7 @@
 //! c <macEdge> <a> <b> <clip> (layout) | t <base64> (clipboard) | La id,x,y;... (new Mac display origins).
 //! From the daemon: l | x f (Mac pushed back at f) | g x,y,w,h,id;... (Mac screens) | t <base64> (Mac clipboard) |
 //! Li <displayId> <edge> <f> (where the iPad sits, learned from a Universal Control crossing) | X (the iPad trip ended:
-//! cursor back where it left). The PC sends E f (pushed through the bottom of the main screen at fraction f: the Mac
+//! cursor back where it left). The PC sends E f (pushed through the configured iPad edge, kvm.json ipad_side/ipad_screen, at fraction f: the Mac
 //! carries the pointer through its own screen to the iPad).
 //! KvmBridge's Synergy helper mode is not ported.
 //!
@@ -35,7 +35,7 @@ use windows::Win32::System::Memory::*;
 use windows::Win32::System::StationsAndDesktops::*;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
-use windows::Win32::UI::Input::{GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RID_INPUT, RIDEV_INPUTSINK, RIM_TYPEMOUSE, RegisterRawInputDevices};
+use windows::Win32::UI::Input::{GetRawInputData, GetRawInputDeviceInfoW, RIDI_DEVICENAME, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RID_INPUT, RIDEV_INPUTSINK, RIM_TYPEMOUSE, RegisterRawInputDevices};
 use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::*;
@@ -66,11 +66,15 @@ pub struct KvmCfg {
     /// Switches computers: brings the Mac screens' viewers up and the keyboard and mouse to the Mac, or back.
     /// Like "Ctrl+Shift+Alt+Home"; empty = off.
     pub hotkey: String,
+    /// Pushing this side of PC screen `ipad_screen` (index as in Layout; None = primary) jumps straight to the
+    /// iPad: top, bottom, left, right or off.
+    pub ipad_side: String,
+    pub ipad_screen: Option<usize>,
 }
 
 impl Default for KvmCfg {
     fn default() -> Self {
-        KvmCfg { enabled: false, host: "192.168.1.104".into(), port: 47812, gain: 1.0, raw: true, clip: true, side: "bottom".into(), offset: None, mods: [0, 2, 1], hotkey: "Ctrl+Shift+Alt+Home".into() }
+        KvmCfg { enabled: false, host: "192.168.1.104".into(), port: 47812, gain: 1.0, raw: true, clip: true, side: "bottom".into(), offset: None, mods: [0, 2, 1], hotkey: "Ctrl+Shift+Alt+Home".into(), ipad_side: "bottom".into(), ipad_screen: None }
     }
 }
 
@@ -303,8 +307,9 @@ pub struct Link {
     mac_len: f64,
     pub ok: bool,
     mons: Vec<Rect>,
-    /// The primary monitor: its bottom edge jumps to the iPad.
-    main: Rect,
+    /// The screen whose `ipad_side` jumps to the iPad.
+    pub ipad: Rect,
+    pub ipad_side: String,
     /// Where the PC cursor waits while the Mac has the input: the middle of the primary monitor.
     park: (i32, i32),
 }
@@ -344,8 +349,9 @@ pub fn build(cfg: &KvmCfg, geo: &str, monitors: &[Monitor]) -> Link {
         mac_start: m0 as f64,
         mac_len,
         ok,
+        ipad: cfg.ipad_screen.and_then(|i| mons.get(i)).copied().unwrap_or(main),
+        ipad_side: cfg.ipad_side.clone(),
         mons,
-        main,
         park: (main.x + main.w / 2, main.y + main.h / 2),
     }
 }
@@ -678,11 +684,21 @@ fn at_edge(l: &Link, p: POINT) -> Option<i32> {
     at.then_some(pos)
 }
 
-/// Pushing the bottom of the main screen: the fraction along it once the cursor has stayed on the last row, still
-/// moving, long enough that it isn't a fling to the taskbar.
+/// Pushing the iPad edge: the fraction along it once the cursor has stayed on the last row, still moving, long
+/// enough that it isn't a fling to the taskbar.
 fn ipad_push(h: &mut Hooks, l: &Link, p: POINT) -> Option<f64> {
-    let m = l.main;
-    let at = m.w > 0 && p.y >= m.bottom() - 1 && p.x >= m.x && p.x < m.right() && !on_screen(l, p.x, m.bottom());
+    let r = l.ipad;
+    let (along, a0, a1) = if hz(&l.ipad_side) { (p.x, r.x, r.right()) } else { (p.y, r.y, r.bottom()) };
+    let at = r.w > 0
+        && along >= a0
+        && along < a1
+        && match l.ipad_side.as_str() {
+            "top" => p.y <= r.y && !on_screen(l, p.x, r.y - 1),
+            "left" => p.x <= r.x && !on_screen(l, r.x - 1, p.y),
+            "right" => p.x >= r.right() - 1 && !on_screen(l, r.right(), p.y),
+            "bottom" => p.y >= r.bottom() - 1 && !on_screen(l, p.x, r.bottom()),
+            _ => false,
+        };
     let now = now_ms();
     if !at || now.saturating_sub(h.push_last) > 250 {
         h.push_n = 0;
@@ -690,16 +706,16 @@ fn ipad_push(h: &mut Hooks, l: &Link, p: POINT) -> Option<f64> {
     if !at {
         return None;
     }
-    if h.push_n > 0 && (p.x - h.push_x).abs() > 120 {
+    if h.push_n > 0 && (along - h.push_x).abs() > 120 {
         h.push_n = 0; // sliding along the row toward something else, not pushing down
     }
     if h.push_n == 0 {
         h.push_t0 = now;
-        h.push_x = p.x;
+        h.push_x = along;
     }
     h.push_n += 1;
     h.push_last = now;
-    (h.push_n >= 8 && now - h.push_t0 >= 400).then(|| (p.x - m.x) as f64 / m.w as f64)
+    (h.push_n >= 8 && now - h.push_t0 >= 400).then(|| (along - a0) as f64 / (a1 - a0) as f64)
 }
 
 fn buttons_down() -> bool {
@@ -726,6 +742,16 @@ fn enter(h: &mut Hooks, e: String) {
     hold_local(h);
     LAST_RX.store(now_ms(), SeqCst);
     REMOTE.store(true, SeqCst);
+    let mut e = e;
+    if let Ok(bytes) = std::fs::read(path("mouse-profile.json")) {
+        if let Ok(mut p) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+            if p.is_object() {
+                p["raw"] = cfg().raw.into();
+                p["gain"] = cfg().gain.into();
+                e.push_str(&format!("\nP {}", p));
+            }
+        }
+    }
     enqueue(e);
     park();
     hide_cursor(true);
@@ -766,6 +792,7 @@ unsafe extern "system" fn mouse_proc(n: i32, w: WPARAM, l: LPARAM) -> LRESULT {
         if m.flags & LLMHF_INJECTED != 0 {
             return next();
         }
+        if w.0 as u32 == WM_MOUSEMOVE && REMOTE.load(SeqCst) { bench_hook(); }
         let msg = w.0 as u32;
         HOOKS.with(|h| {
             let Ok(mut h) = h.try_borrow_mut() else { return next() };
@@ -788,7 +815,13 @@ unsafe extern "system" fn mouse_proc(n: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                     && !buttons_down()
                     && !STATE.lock().unwrap().ipad.is_empty()
                 {
-                    h.back_to = Some(POINT { x: m.pt.x, y: l.main.bottom() - 60 });
+                    let r = l.ipad;
+                    h.back_to = Some(match l.ipad_side.as_str() {
+                        "top" => POINT { x: m.pt.x, y: r.y + 60 },
+                        "left" => POINT { x: r.x + 60, y: m.pt.y },
+                        "right" => POINT { x: r.right() - 60, y: m.pt.y },
+                        _ => POINT { x: m.pt.x, y: r.bottom() - 60 },
+                    });
                     h.push_n = 0;
                     enter(h, format!("E {f:.4}"));
                     return LRESULT(1);
@@ -1068,15 +1101,23 @@ fn hook(h: &mut Hooks) {
 
 /// Raw mouse counts (WM_INPUT) while the Mac has the input: one count is one count, no Windows pointer curve.
 unsafe extern "system" fn raw_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
-    if msg == WM_INPUT && REMOTE.load(SeqCst) {
+    if msg == WM_INPUT && (CAPTURING.load(SeqCst) || (REMOTE.load(SeqCst) && cfg().raw)) {
         let mut buf = [0u64; 12]; // RAWINPUT is 48 bytes on x64; u64 keeps it aligned
         let mut size = size_of_val(&buf) as u32;
         let n = unsafe { GetRawInputData(HRAWINPUT(l.0 as _), RID_INPUT, Some(buf.as_mut_ptr().cast()), &mut size, size_of::<RAWINPUTHEADER>() as u32) };
         let r = unsafe { &*(buf.as_ptr() as *const RAWINPUT) };
-        if n != u32::MAX && r.header.dwType == RIM_TYPEMOUSE.0 {
+        if n == size_of::<RAWINPUT>() as u32 && r.header.dwType == RIM_TYPEMOUSE.0 {
             let m = unsafe { r.data.mouse };
             if m.usFlags.0 & 1 == 0 {
                 // relative (MOUSE_MOVE_RELATIVE = 0)
+                if CAPTURING.load(SeqCst) && (m.lLastX != 0 || m.lLastY != 0) {
+                    let mut samples = PROFILE_SAMPLES.lock().unwrap();
+                    if samples.len() < 100_000 { samples.push((Instant::now(), (m.lLastX as f64).hypot(m.lLastY as f64))); }
+                    let mut d = PROFILE_DEVICES.lock().unwrap();
+                    let h = r.header.hDevice.0 as isize;
+                    match d.iter_mut().find(|e| e.0 == h) { Some(e) => e.1 += 1, None => d.push((h, 1)) }
+                }
+                if !REMOTE.load(SeqCst) || !cfg().raw { return unsafe { DefWindowProcW(hwnd, msg, w, l) }; }
                 let g = cfg().gain;
                 let mut a = ACC.lock().unwrap();
                 a.0 += m.lLastX as f64 * g;
@@ -1218,10 +1259,10 @@ fn sender(rx: Receiver<String>) {
             buf.push_str(&more);
             buf.push('\n');
         }
-        if let Some(st) = STREAM.lock().unwrap().as_ref()
-            && (&*st).write_all(buf.as_bytes()).is_err()
-        {
-            let _ = st.shutdown(Shutdown::Both); // reader notices and reconnects
+        if let Some(st) = STREAM.lock().unwrap().as_ref() {
+            if (&*st).write_all(buf.as_bytes()).is_err() {
+                let _ = st.shutdown(Shutdown::Both);
+            } else { bench_send(buf.len(), buf.lines().any(|l| l.starts_with("m "))); }
         }
     }
 }
@@ -1266,7 +1307,7 @@ fn flusher() {
         let remote = REMOTE.load(SeqCst);
         if remote != fast {
             fast = remote;
-            unsafe { _ = if fast { timeBeginPeriod(1) } else { timeEndPeriod(1) } };
+            if fast { precise_timers() } else { unsafe { _ = timeEndPeriod(1) } };
         }
         std::thread::sleep(Duration::from_millis(if remote { 4 } else { 50 }));
         {
@@ -1282,6 +1323,7 @@ fn flusher() {
         if poll.elapsed() >= Duration::from_secs(1) {
             poll = Instant::now();
             poll_files(&mut seen);
+            bench_flush();
             let d = on_default_desktop();
             if d && !desk {
                 // unlocked: same as after sleep
@@ -1673,5 +1715,140 @@ mod tests {
         assert_eq!(p.len(), 2);
         assert_eq!(std::fs::read(&p[0]).unwrap(), b"abc");
         assert!(p[1].ends_with("b.txt"));
+    }
+}
+
+
+static CAPTURING: AtomicBool = AtomicBool::new(false);
+static PROFILE_SAMPLES: Mutex<Vec<(Instant, f64)>> = Mutex::new(Vec::new());
+static PROFILE_DEVICES: Mutex<Vec<(isize, u32)>> = Mutex::new(Vec::new());
+
+fn percentiles(v: &mut [f64]) -> (f64, f64) {
+    v.sort_by(f64::total_cmp);
+    if v.is_empty() { (0.0, 0.0) } else { (v[(v.len()-1)/2], v[v.len()-1]) }
+}
+
+/// Standalone capture: no KVM connection, cursor capture, or registry writes.
+/// 1 ms timer resolution. Windows 11 ignores `timeBeginPeriod` for processes whose
+/// windows are hidden or minimized unless they opt out of timer coalescing.
+fn precise_timers() {
+    use windows::Win32::System::Threading::*;
+    let s = PROCESS_POWER_THROTTLING_STATE {
+        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+        StateMask: 0,
+    };
+    unsafe {
+        _ = SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &s as *const _ as _, size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32);
+        _ = timeBeginPeriod(1);
+    }
+}
+
+pub fn mouse_profile() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    use windows::Win32::System::Registry::*;
+    use windows::core::w;
+    let mut speed = 0u32;
+    let mut mouse = [0i32; 3];
+    unsafe {
+        SystemParametersInfoW(SPI_GETMOUSESPEED, 0, Some((&mut speed as *mut u32).cast()), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0))?;
+        SystemParametersInfoW(SPI_GETMOUSE, 0, Some(mouse.as_mut_ptr().cast()), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0))?;
+    }
+    let curve = |name: windows::core::PCWSTR| -> std::result::Result<Vec<f64>, Box<dyn std::error::Error>> {
+        let mut b = [0u8; 40];
+        let mut n = 40u32;
+        unsafe { RegGetValueW(HKEY_CURRENT_USER, w!("Control Panel\\Mouse"), name, RRF_RT_REG_BINARY, None, Some(b.as_mut_ptr().cast()), Some(&mut n)).ok()?; }
+        if n != 40 { return Err("Mouse curve must contain five fixed-point values".into()); }
+        Ok(b.chunks_exact(8).map(|v| u64::from_le_bytes(v.try_into().unwrap()) as f64 / 65536.0).collect())
+    };
+    let x = curve(w!("SmoothMouseXCurve"))?;
+    let y = curve(w!("SmoothMouseYCurve"))?;
+    raw_window();
+    precise_timers(); // else 1 ms sleeps round up to the 15.6 ms tick and pace the pump
+    CAPTURING.store(true, SeqCst);
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(3) {
+        unsafe {
+            let mut msg = MSG::default();
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        std::thread::sleep(Duration::from_micros(500));
+    }
+    CAPTURING.store(false, SeqCst);
+    unsafe { _ = timeEndPeriod(1) };
+    let samples = PROFILE_SAMPLES.lock().unwrap();
+    if samples.len() < 2 { return Err("Move the mouse throughout the three-second capture and retry".into()); }
+    let seconds = start.elapsed().as_secs_f64();
+    let mut gaps: Vec<f64> = samples.windows(2).map(|p| p[1].0.duration_since(p[0].0).as_secs_f64()*1000.0).collect();
+    let (median, max) = percentiles(&mut gaps);
+    let p10 = gaps[gaps.len()/10];
+    let devices: Vec<(String, u32)> = PROFILE_DEVICES.lock().unwrap().iter().map(|&(h, n)| {
+        let mut name = [0u16; 256];
+        let mut len = 256u32;
+        let got = unsafe { GetRawInputDeviceInfoW(Some(HANDLE(h as _)), RIDI_DEVICENAME, Some(name.as_mut_ptr().cast()), &mut len) };
+        (if got == u32::MAX || got == 0 { format!("{h:#x}") } else { String::from_utf16_lossy(&name[..got as usize]).trim_end_matches('\0').to_string() }, n)
+    }).collect();
+    let p = serde_json::json!({"speed":speed,"precision":mouse[2]!=0,"threshold1":mouse[0],"threshold2":mouse[1],"x":x,"y":y,
+        "raw":true,"gain":1.0,"stats":{"seconds":seconds,"events_s":samples.len() as f64/seconds,"gap_median_ms":median,"gap_p10_ms":p10,"gap_max_ms":max,"devices":devices,"counts_s":samples.iter().map(|p|p.1).sum::<f64>()/seconds}});
+    std::fs::write(path("mouse-profile.json"), serde_json::to_vec(&p)?)?;
+    let _ = std::fs::remove_file(path("mouse-profile-error.txt"));
+    Ok(())
+}
+
+
+#[derive(Default)]
+struct MouseTiming {
+    enabled: bool,
+    hooks: usize,
+    pending: Vec<Instant>,
+    latencies: Vec<f64>,
+    gaps: Vec<f64>,
+    last_send: Option<Instant>,
+    bytes: usize,
+    start: Option<Instant>,
+}
+static MOUSE_TIMING: Mutex<MouseTiming> = Mutex::new(MouseTiming { enabled: false, hooks: 0, pending: Vec::new(), latencies: Vec::new(), gaps: Vec::new(), last_send: None, bytes: 0, start: None });
+fn bench_hook() {
+    let mut b = MOUSE_TIMING.lock().unwrap();
+    if b.enabled {
+        b.hooks += 1;
+        if b.pending.len() < 100_000 { b.pending.push(Instant::now()); }
+    }
+}
+fn bench_send(bytes: usize, motion: bool) {
+    let mut b = MOUSE_TIMING.lock().unwrap();
+    if !b.enabled { return; }
+    b.bytes += bytes;
+    if !motion { return; }
+    let now = Instant::now();
+    if let Some(last) = b.last_send { if b.gaps.len() < 100_000 { b.gaps.push(now.duration_since(last).as_secs_f64()*1000.0); } }
+    b.last_send = Some(now);
+    let pending = std::mem::take(&mut b.pending);
+    for at in pending { if b.latencies.len() < 100_000 { b.latencies.push(now.duration_since(at).as_secs_f64()*1000.0); } }
+}
+fn bench_flush() {
+    let enabled = config::dir().join("bench.txt").exists();
+    let old = {
+        let mut b = MOUSE_TIMING.lock().unwrap();
+        std::mem::replace(&mut *b, MouseTiming { enabled, start: Some(Instant::now()), ..Default::default() })
+    };
+    if !old.enabled || !enabled { return; }
+    let mut old = old;
+    let seconds = old.start.map(|s|s.elapsed().as_secs_f64()).unwrap_or(1.0);
+    let (lp, lm) = percentiles(&mut old.latencies);
+    let (gp, gm) = percentiles(&mut old.gaps);
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(config::dir().join("bench.csv")) {
+        let _ = writeln!(f, "mouse,{},{:.2},{lp:.3},{lm:.3},{gp:.3},{gm:.3},{:.2}", now_ms(), old.hooks as f64/seconds, old.bytes as f64/seconds);
+    }
+}
+
+#[cfg(test)]
+mod mouse_tests {
+    #[test]
+    fn percentiles() {
+        assert_eq!(super::percentiles(&mut []), (0.0,0.0));
+        assert_eq!(super::percentiles(&mut [9.0,1.0,4.0]), (4.0,9.0));
     }
 }

@@ -544,6 +544,23 @@ impl Settings {
             ui.label("Pointer speed on the Mac");
             ui.add(egui::Slider::new(&mut self.kvm.gain, 0.25..=4.0).logarithmic(true));
         });
+        ui.horizontal(|ui| {
+            ui.label("Jump to the iPad from");
+            let name = |s: Option<usize>| s.map_or("the main screen".to_string(), |i| format!("PC {}", i + 1));
+            egui::ComboBox::from_id_salt("ipad_screen").selected_text(name(self.kvm.ipad_screen)).show_ui(ui, |ui| {
+                ui.selectable_value(&mut self.kvm.ipad_screen, None, name(None));
+                for i in 0..kvm::pc_screens(&self.monitors).len() {
+                    ui.selectable_value(&mut self.kvm.ipad_screen, Some(i), name(Some(i)));
+                }
+            });
+            egui::ComboBox::from_id_salt("ipad_side").selected_text(&self.kvm.ipad_side).show_ui(ui, |ui| {
+                for s in ["bottom", "top", "left", "right", "off"] {
+                    ui.selectable_value(&mut self.kvm.ipad_side, s.to_string(), s);
+                }
+            });
+        })
+        .response
+        .on_hover_text("Push that edge (purple) to go straight to the iPad through the Mac.");
         ui.checkbox(&mut self.arrange, "Arrange the Mac's own screens (sent to the Mac)");
 
         let state = &self.kvm_state;
@@ -634,6 +651,17 @@ impl Settings {
             painter.text(v.center(), egui::Align2::CENTER_CENTER, "iPad\n(Universal Control)", font.clone(), text);
         }
         let link = kvm::build(&self.kvm, &state.mac_geo, &self.monitors);
+        if link.ipad.w > 0 && !state.ipad.is_empty() && !self.arrange {
+            let v = to_view(link.ipad);
+            let (p, q) = match link.ipad_side.as_str() {
+                "top" => (v.left_top(), v.right_top()),
+                "left" => (v.left_top(), v.left_bottom()),
+                "right" => (v.right_top(), v.right_bottom()),
+                "bottom" => (v.left_bottom(), v.right_bottom()),
+                _ => (v.center(), v.center()),
+            };
+            painter.line_segment([p, q], egui::Stroke::new(5.0, egui::Color32::from_rgb(150, 90, 220)));
+        }
         if link.ok && !self.arrange {
             let v = to_view(pc);
             let along = |o: i32| if kvm::hz(&self.kvm.side) { area.center().x + (o as f32 - cx) * scale } else { area.center().y + (o as f32 - cy) * scale };
