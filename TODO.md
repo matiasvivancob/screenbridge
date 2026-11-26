@@ -17,7 +17,7 @@ Ordered roughly by value. Tick or delete items as they finish and mirror the res
 - [ ] Confirm the old daemon stays off after a reboot.
 - [ ] Perceived stutter: add PC-side measurement of frame inter-arrival and present-time jitter per display, then decide (pacing fix vs Mac CPU load vs VRR). Ask the owner whether pointer or content stutters, during drag/scroll or steady motion, which display.
 - [ ] iPad pointer feels slower after the PC-bottom-edge jump (owner accepts it; low priority). Idea: compare HID report rates between the two routes.
-- [ ] Stale `kvm.ipad` display id after restart: re-learn or key by edge+fraction only.
+- [x] Stale/poisoned `kvm.ipad`: trips now fall back to every free edge and re-learn (2026-11-26). PC→iPad owner-tested; non-bottom `ipad_side` untested.
 - [ ] Reduce/dedupe log noise (announce failures, `-12900`).
 
 - [ ] Make low-latency RC off the default (pref `enc.llrc` is set to false on this Mac; PC `low_latency_rc` still true) and drop the PC option or send `L0`.
@@ -37,3 +37,10 @@ Ordered roughly by value. Tick or delete items as they finish and mirror the res
 ## Ideas, not approved
 - Adaptive refresh / VRR for the viewer (shelved until jitter is measured).
 - Authentication/encryption for the KVM link.
+
+## Mouse equivalence tooling
+- [x] Capture profiles: both Razer mice report 125 Hz on the PC (see `docs/MOUSE.md`). Skipping originates there.
+- [ ] Find why Windows delivers 125 Hz: in Synapse read each mouse's polling rate and toggle 500→1000; try a non-Razer mouse or a direct motherboard port; stop Razer services for a test capture (needs owner OK); browser mouse-rate checker as an independent measurement.
+- [ ] Cross once so `P` applies; check `kvm: PC mouse` in the Mac log (expect `kvm.gain ≈ 2.03`) and whether travel matches Windows; compare `mouse bench:` skips before/after the adaptive pacer.
+- [ ] Turn both benches off afterwards (`defaults write com.matiasvivancob.screenbridge kvm.bench -bool false`, delete PC `bench.txt`).
+- [ ] Exact per-event timing attribution remains distinct from next-motion-write/next-pacer-submission probes.

@@ -52,3 +52,7 @@ Paths relative to the repo root (`~/Github/screenbridge` on the Mac, `D:\Github\
 
 ## Protocol quick reference (full spec: header of `mac/Sources/KVM/KVM.swift`)
 PC→Mac `m b w k C r e l h c t La E` · Mac→PC `x l h g t Li X`. Port 47812, one `\n`-terminated line per message, fractions are of the bounding box of all Mac displays.
+
+Mouse diagnostics: `mac/Sources/KVM/MouseBench.swift` (receive/pacer probe, pref `kvm.bench`),
+`docs/MOUSE.md` (usage). PC side lives in `windows/src/kvm.rs` on branch `kvm-pc` (PC checkout `D:\Github\screenbridge`).
+`tools/tests/mouse-bench.sh` checks the percentile maths without launching the app.

@@ -14,7 +14,7 @@ final class Pointer {
     }
 
     // Keyed by vendor << 16 | product (from ~/.config/linearmouse/linearmouse.json).
-    static let profiles: [Int: Profile] = [
+    static var profiles: [Int: Profile] = [
         0x1532_008F: Profile(linear: true, accel: 1.3328, speed: 0.1487, reverse: true),  // Razer Naga Pro (wired)
         0x1532_0090: Profile(linear: true, accel: 0.603, speed: 0.2567),                  // Razer Naga Pro (wireless)
         0x1532_0067: Profile(accel: 0.1, speed: 0.25, reverse: true),                      // Razer Naga Trinity
@@ -40,6 +40,7 @@ final class Pointer {
     }
 
     func start() {
+        NotificationCenter.default.addObserver(forName: Notification.Name("WindowsMouseProfile"), object: nil, queue: .main) { [weak self] _ in self?.applyAll() }
         let me = Unmanaged.passUnretained(self).toOpaque()
         IOHIDManagerSetDeviceMatchingMultiple(manager, [[kIOHIDDeviceUsagePageKey: 1, kIOHIDDeviceUsageKey: 2],
                                                         [kIOHIDDeviceUsagePageKey: 1, kIOHIDDeviceUsageKey: 1]] as CFArray)

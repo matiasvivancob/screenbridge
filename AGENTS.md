@@ -28,7 +28,7 @@ One native app per machine that extends the Mac's screens onto a Windows PC and 
 - Control: TCP **47812**, line protocol, PC connects to the Mac. Spec in the header of `mac/Sources/KVM/KVM.swift` (the source of truth; `docs/PROTOCOL.md` covers the video link and is older).
 - The PC decides when to cross: it hooks mouse/keyboard (low-level hooks), sends `e <f>` at the edge, parks its own cursor and streams deltas. The Mac replays them through the root helper so macOS (and Universal Control) sees real HID.
 - Helper: unix socket `/var/run/screenbridge-hid.sock`, registered via `SMAppService.daemon` (label `com.matiasvivancob.screenbridge.hid`). Uses the Karabiner DriverKit VirtualHIDDevice driver (1.8.0), which must stay installed.
-- iPad: Universal Control state is read from notify key `user.uid.<uid>.com.apple.universalcontrol.inputstate` (bit 2 = pointer is on the remote device). The Mac learns the iPad's edge from the cursor position at that moment and stores it in UserDefaults `kvm.ipad`.
+- iPad: Universal Control state is read from notify key `user.uid.<uid>.com.apple.universalcontrol.inputstate` (bit 2 = pointer is on the remote device). The Mac learns the iPad's edge from the cursor position at that moment and stores it in UserDefaults `kvm.ipad` (only edges with no display beyond them). A PC `E` trip tries that edge, then every other free edge, and saves the one that works. The PC side and screen of the jump are `ipad_side`/`ipad_screen` in `kvm.json` (Layout tab).
 - iPad trip (PC bottom edge → iPad): PC sends `E f`, Mac warps to the iPad edge and pushes until Universal Control takes over; `X` tells the PC it ended.
 - Virtual display ids change on every ScreenBridge restart. Never trust a saved display id.
 

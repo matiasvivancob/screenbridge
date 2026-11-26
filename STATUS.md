@@ -1,10 +1,10 @@
 # STATUS.md
 
-Last updated: 2026-11-14. Update this whenever state changes.
+Last updated: 2026-11-26. Update this whenever state changes.
 
 ## Git state
-- Mac, branch `unified`: HEAD `4d27585` "KVM: jump from PC bottom edge straight to the iPad". Clean except the five new doc files until committed.
-- PC (`D:\Github\screenbridge`, branch `kvm-pc`): HEAD `e31632e` "KVM: push the PC main screen's bottom edge to jump to the iPad". Untracked helper files there: `docs/trailer-script.md`, `windows/bench-run.cmd`, `bench-run.vbs`, `mons.ps1`, `mons.txt`, `shot.png`, `shot.ps1`. (`bench-run.*` are needed by the `sbrun` scheduled task.)
+- Mac, branch `unified`: HEAD "KVM: mouse profile and bench, adaptive pacer, iPad trip fallback". Clean.
+- PC (`D:\Github\screenbridge`, branch `kvm-pc`): HEAD `2cdb740` "KVM: configurable iPad jump edge, mouse profile, raw-input fix". Untracked helper files there: `docs/trailer-script.md`, `windows/bench-run.cmd`, `bench-run.vbs`, `ev.ps1`, `mons.ps1`, `mons.txt`, `shot.png`, `shot.ps1`, `usb.ps1`, `usb2.ps1`. (`bench-run.*` are needed by the `sbrun` scheduled task.)
 - Nothing pushed anywhere. The two branches are unmerged.
 
 ## Works (owner-tested)
@@ -37,11 +37,16 @@ Mouse/keyboard/iPad dead, screens fine, even after reboot. Cause: old LaunchDaem
 - Verified 2026-11-19: three displays named "C24F390 1/LG ULTRAGEAR/C24F390 2 (ScreenBridge)" with the same hashed serials across restarts; `net.iface` en0 (Wi-Fi) and en7 (Ethernet) each bound every socket to that IP and the PC reconnected KVM at the new IP. Not checked: the menu itself, the arrangement.
 - **Ghost displays:** if the built-in screen is asleep, macOS neither tears down nor creates virtual displays: the old ones linger and new ones are "refused". `caffeinate -u -t 2` wakes it and the ghosts vanish; then relaunch. Seen 2026-11-19 after leaving the Mac idle.
 
+## 2026-11-26: iPad jump fixed + configurable (deployed on both, uncommitted)
+- Cause of "PC→iPad stopped": Mac `kvm.ipad` had learned `left` of display 1 (between screens), so every `E` failed. Also the PC app was not running.
+- Mac: `Layout.edgeUnderCursor` ignores edges with a display beyond them (`Layout.free`); `startTrip` tries the learned edge (1 s), then each free edge, main display first (0.5 s each), and learns the one Universal Control takes (`kvm: iPad learned at …`).
+- PC: `kvm.json` `ipad_side` (bottom/top/left/right/off, default bottom) and `ipad_screen` (index as "PC n" in Layout, null = primary); Layout tab has "Jump to the iPad from" combos and draws the jump edge purple. Owner-tested 2026-11-26: bottom of main screen → iPad works. Other sides untested.
+
 ## Known weak spots (start the bug hunt here)
 0. Mac wired adapter `en11` is a USB 10/100 LAN dongle (100 Mbit max, not a cable fault). A gigabit adapter would help video and jitter.
 1. `KVM.serve()` loops on `listenSocket()` failure with `sleep(5)` and logs nothing. Hard to diagnose (see incident).
 2. **Stuttering** the owner perceives on the PC viewer is unresolved. Measured: Google Drive paused cut lost packets 66→13 and max encode 94→69 ms, but owner says it feels the same. Mac load ~9 on 8 cores (WindowServer, Chrome, Claude app, a computer-use service). Frame-arrival jitter and presentation cadence were never measured. Real VRR was shelved; idle-display fps cap was dropped (capture already sends ~1 fps when idle).
-3. Saved iPad position (`kvm.ipad` in UserDefaults: display id, edge, fraction) goes stale because display ids change on restart. `startTrip` falls back to the main display and re-saves; check other readers of that key. **Seen 2026-11-05:** the saved edge was `right` (wrong) so PC→iPad trips failed ("Universal Control didn't take over"); using Mac→iPad once re-learned `bottom` and the PC jump worked. `ucChanged` learns the edge from wherever the cursor is when Universal Control engages, so one odd crossing can poison it.
+3. Saved iPad position (`kvm.ipad` in UserDefaults: display id, edge, fraction) goes stale because display ids change on restart. `startTrip` falls back to the main display and re-saves; check other readers of that key. **Seen 2026-11-05:** the saved edge was `right` (wrong) so PC→iPad trips failed ("Universal Control didn't take over"); using Mac→iPad once re-learned `bottom` and the PC jump worked. `ucChanged` learns the edge from wherever the cursor is when Universal Control engages, so one odd crossing can poison it. **Mitigated 2026-11-26** (free edges only, trip fallback).
 4. `ipad_push` (PC `kvm.rs`): fires after ≥8 mouse events over ≥150 ms with gaps ≤250 ms on the bottom row. Heuristic; could misfire on taskbar interaction or miss on a high-DPI/clamped hook.
 5. `startTrip` timer (10 ms ticks, up to 1.5 s) stops on the next tick after Universal Control takes over; may send a few extra `m 0 6`. Races between `ucChanged`, `end()` and the timer are plausible.
 6. Protocol is plain TCP, restricted only by source IP (`kvm.pcAddress`, default `192.168.1.97`). No auth/encryption.
@@ -56,3 +61,12 @@ Synergy (service + tray + a client connected to the PC), Hammerspoon, LinearMous
 ## Environment snapshot
 macOS 27.3 (Darwin 27.3.0), Apple Silicon. Karabiner DriverKit VirtualHIDDevice 1.8.0 `[activated enabled]`. Helper `screenbridge-hid` running as root (label `com.matiasvivancob.screenbridge.hid`). Signed with an Apple Development identity, so TCC permissions stick.
 PC was unreachable over ssh (no route to host) when this file was written; PC-side facts come from the last successful check.
+
+## 2026-11-19: mouse tooling (deployed on both machines, uncommitted)
+- PC: raw input only feeds `ACC` when `cfg.raw` (before, non-raw mode summed raw counts + accelerated deltas); `--mouse-profile` capture (task `sbprofile`); cached `P <json>` after `e`; `mouse,…` rows in `bench.csv` while `bench.txt` exists (on now).
+- Mac: `MouseBench` (pref `kvm.bench`, on now) logs per-second `mouse bench:` lines + `~/Library/Logs/ScreenBridge-mouse.csv`; `P` → `kvm.pcMouse`, `kvm.gain`, virtual-pointer profile via `pointerProfile(fromWindows:)`. See docs/MOUSE.md.
+- Profiles captured (Naga Trinity and Naga Pro, different USB hubs/root hubs, Synapse at 500 and 1000 Hz, with and without 1 ms timers): **always 125 events/s, gap median 8.1 ms**. Mac bench p50 8.3 ms matches. The skipping is the PC delivering 125 Hz (Synapse 4 / Razer driver / USB path), not the app or the network. Open: why; see TODO.
+- PC profile stats now include `gap_p10_ms` and `devices` (raw-input device path + count); capture and remote flush loop opt out of Win11 timer coalescing (`precise_timers()`; no effect on the cadence).
+- Mac `MovePacer` spreads each delta over the measured arrival gap (1–4 × 2 ms) instead of fixed 3 ticks (installed; owner: "feels better"). `P` applied on crossing: `kvm: PC mouse … speed 10, precision`, `kvm.gain` = 2.03.
+- 17:56 crossing: Mac bench showed ~236 events/s, gap p50 4.1 ms, 0 skips (250 Hz, up from 125). Unknown which mouse/setting caused the change; recapture on the PC to tie it to a device.
+- PC untracked helpers to remove later: `windows/usb.ps1`, `windows/usb2.ps1`.

@@ -4,6 +4,7 @@
 //
 // TCP line protocol on port 47812, from the configured PC address only:
 //   PC -> Mac  m dx dy | b n 0|1 | w v h | k usage 0|1 | C usage 0|1 | r   input (only during a session)
+//              P <json> cached Windows mouse profile (speed, precision, x/y curves, raw, gain, stats)
 //              e <f>   session start, PC cursor crossed at fraction f of the linked Mac edge
 //              l       PC took input back      h   heartbeat (echoed); 1 s without data ends the session
 //              E <f>   iPad trip: PC pushed the bottom of its main screen at fraction f; the pointer is carried
@@ -68,6 +69,7 @@ final class KVM {
     private var activity: NSObjectProtocol?
 
     func start() {
+        if let p = UserDefaults.standard.string(forKey: "kvm.pcMouse") { applyWindowsMouse(p) }
         // Keeps macOS from napping the app's timers and threads while input is streaming.
         activity = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .latencyCritical], reason: "KVM input")
         Thread.detachNewThread { [weak self] in self?.serve() }
@@ -165,7 +167,10 @@ final class KVM {
                     guard onMac else { continue }
                     if op == "m" {
                         let p = cmd.split(separator: " ")
-                        if p.count == 3, let x = Int(p[1]), let y = Int(p[2]), abs(x) <= 10000, abs(y) <= 10000 { mx += x; my += y }
+                        if p.count == 3, let x = Int(p[1]), let y = Int(p[2]), (-10000...10000).contains(x), (-10000...10000).contains(y) {
+                            pacer.record(x, y, bytes: cmd.utf8.count + 1)
+                            mx += x; my += y
+                        }
                     } else {
                         if mx != 0 || my != 0 { pacer.add(mx, my); mx = 0; my = 0 }
                         flush()
@@ -224,8 +229,10 @@ final class KVM {
     private func handle(_ cmd: String) {
         let parts = cmd.split(separator: " ", maxSplits: 1).map(String.init)
         let arg = parts.count > 1 ? parts[1] : ""
-        if !["h", "m", "t"].contains(parts[0]) { log("kvm: rx \(cmd.prefix(60)) onMac=\(onMac)") }
+        if !["h", "m", "t", "P"].contains(parts[0]) { log("kvm: rx \(cmd.prefix(60)) onMac=\(onMac)") }
         switch parts[0] {
+        case "P":
+            applyWindowsMouse(arg)
         case "e":
             // e f [display x y]: crossed at fraction f of the edge, or (computer-switch hotkey) landed on the PC's
             // viewer for that ScreenBridge display at fraction x, y of it.
@@ -272,51 +279,70 @@ final class KVM {
     /// through it until Universal Control takes over (or gives up and hands the pointer back to the PC).
     private func startTrip(_ f: Double?) {
         guard let f, (0...1).contains(f), !onMac else { return }
-        guard var i = UserDefaults.standard.dictionary(forKey: "kvm.ipad"), let id = i["id"] as? Int,
-              let edge = i["edge"] as? String, let at = i["f"] as? Double else {
-            log("kvm: iPad trip without a known iPad")
-            write("X")
-            return
+        // The learned edge first, then every edge with no display beyond it (main display first): one bad
+        // crossing or a rearrangement no longer strands the jump. The edge that works is learned.
+        let shown = Layout.displays().sorted { $0.id == CGMainDisplayID() && $1.id != CGMainDisplayID() }
+        var tries: [(id: CGDirectDisplayID, b: CGRect, edge: String, at: Double)] = []
+        if let i = UserDefaults.standard.dictionary(forKey: "kvm.ipad"), let edge = i["edge"] as? String,
+           let at = i["f"] as? Double,
+           let d = shown.first(where: { Int($0.id) == i["id"] as? Int }) ?? shown.first(where: { $0.id == CGMainDisplayID() }) {
+            tries.append((d.id, d.bounds, edge, at))
         }
-        // Virtual display ids change whenever ScreenBridge restarts: fall back to the main display.
-        let shown = Layout.displays()
-        guard let d = shown.first(where: { Int($0.id) == id }) ?? shown.first(where: { $0.id == CGMainDisplayID() }) else { return write("X") }
-        let b = d.bounds
-        if Int(d.id) != id {
-            i["id"] = Int(d.id)
-            UserDefaults.standard.set(i, forKey: "kvm.ipad")
-            sendIpad()
+        for d in shown {
+            for e in ["bottom", "top", "left", "right"] where Layout.free(d.bounds, e) && !tries.contains(where: { $0.id == d.id && $0.edge == e }) {
+                tries.append((d.id, d.bounds, e, 0.5))
+            }
         }
-        let horizontal = edge == "top" || edge == "bottom"
-        let along = (horizontal ? b.minX + at * b.width : b.minY + at * b.height) + (f - 0.5) * 2 * KVM.tripSpan
-        let p: CGPoint
-        let (dx, dy): (Int, Int)
-        switch edge {
-        case "top": p = CGPoint(x: min(max(along, b.minX + 1), b.maxX - 2), y: b.minY + 1); (dx, dy) = (0, -6)
-        case "bottom": p = CGPoint(x: min(max(along, b.minX + 1), b.maxX - 2), y: b.maxY - 2); (dx, dy) = (0, 6)
-        case "left": p = CGPoint(x: b.minX + 1, y: min(max(along, b.minY + 1), b.maxY - 2)); (dx, dy) = (-6, 0)
-        default: p = CGPoint(x: b.maxX - 2, y: min(max(along, b.minY + 1), b.maxY - 2)); (dx, dy) = (6, 0)
+        guard !tries.isEmpty else {
+            log("kvm: iPad trip: no free screen edge")
+            return write("X")
         }
         onMac = true
         trip = true
         push = 0
         HID.shared.send("r")
-        warp(to: p)
-        log("kvm: iPad trip at \(f) -> \(Int(p.x)),\(Int(p.y)) \(edge)")
         onChange?()
-        var ticks = 0
+        var k = -1, ticks = 0, limit = 0, step = (0, 0)
+        func next() {
+            k += 1
+            let (_, b, edge, at) = tries[k]
+            let horizontal = edge == "top" || edge == "bottom"
+            let along = (horizontal ? b.minX + at * b.width : b.minY + at * b.height) + (f - 0.5) * 2 * KVM.tripSpan
+            let p: CGPoint
+            switch edge {
+            case "top": p = CGPoint(x: min(max(along, b.minX + 1), b.maxX - 2), y: b.minY + 1); step = (0, -6)
+            case "bottom": p = CGPoint(x: min(max(along, b.minX + 1), b.maxX - 2), y: b.maxY - 2); step = (0, 6)
+            case "left": p = CGPoint(x: b.minX + 1, y: min(max(along, b.minY + 1), b.maxY - 2)); step = (-6, 0)
+            default: p = CGPoint(x: b.maxX - 2, y: min(max(along, b.minY + 1), b.maxY - 2)); step = (6, 0)
+            }
+            ticks = 0
+            limit = k == 0 ? 100 : 50
+            warp(to: p)
+            log("kvm: iPad trip at \(f) -> \(Int(p.x)),\(Int(p.y)) \(edge)")
+        }
+        next()
         tripTimer = Timer.scheduledTimer(withTimeInterval: 0.01, repeats: true) { [weak self] t in
             guard let self else { return t.invalidate() }
             ticks += 1
-            if self.ucRemote { return t.invalidate() }
-            if ticks > 150 {
+            if self.ucRemote {
+                t.invalidate()
+                let w = tries[k], old = UserDefaults.standard.dictionary(forKey: "kvm.ipad")
+                if old?["id"] as? Int != Int(w.id) || old?["edge"] as? String != w.edge {
+                    UserDefaults.standard.set(["id": Int(w.id), "edge": w.edge, "f": w.at], forKey: "kvm.ipad")
+                    log("kvm: iPad learned at \(w.edge) of display \(w.id)")
+                    self.sendIpad()
+                }
+                return
+            }
+            if ticks > limit {
+                if k + 1 < tries.count { return next() }
                 t.invalidate()
                 log("kvm: iPad trip: Universal Control didn't take over")
                 self.write("X")
                 self.end("no iPad")
                 return
             }
-            HID.shared.send("m \(dx) \(dy)")
+            HID.shared.send("m \(step.0) \(step.1)")
         }
     }
 
@@ -427,16 +453,32 @@ final class MovePacer {
     }()
     private var running = false
 
-    private var rx = 0.0, ry = 0.0
+    private let bench = MouseBench()
+
+    func record(_ dx: Int, _ dy: Int, bytes: Int) {
+        let now = ProcessInfo.processInfo.systemUptime
+        q.async { self.bench.receive(dx, dy, time: now, bytes: bytes) }
+    }
+
+    private func submit(_ dx: Int, _ dy: Int) {
+        bench.submitted()
+        HID.shared.send("m \(dx) \(dy)")
+    }
+
+    private var rx = 0.0, ry = 0.0, last = 0.0
 
     func add(_ dx: Int, _ dy: Int) {
         // Speed scale: `defaults write com.matiasvivancob.screenbridge kvm.gain 1.5` (read live, default 1).
         let g = UserDefaults.standard.object(forKey: "kvm.gain") as? Double ?? 1
+        let now = ProcessInfo.processInfo.systemUptime
         q.async { [self] in
             rx += Double(dx) * g; ry += Double(dy) * g
             let ix = Int(rx.rounded(.towardZero)), iy = Int(ry.rounded(.towardZero))
             rx -= Double(ix); ry -= Double(iy)
-            x += ix; y += iy; ticks = 3
+            // Spread over the arrival gap (2 ms ticks, at most 8 ms): a 125 Hz mouse sends every 8 ms,
+            // and a fixed 6 ms spread left a 2 ms stall per packet.
+            ticks = min(max(Int(((now - last) * 500).rounded()), 1), 4); last = now
+            x += ix; y += iy
             if !running { running = true; timer.resume() }
         }
     }
@@ -444,7 +486,7 @@ final class MovePacer {
     /// Sends everything queued now (before a button or key, so order is kept).
     func drain() {
         q.sync {
-            if x != 0 || y != 0 { HID.shared.send("m \(x) \(y)") }
+            if x != 0 || y != 0 { submit(x, y) }
             x = 0; y = 0; ticks = 0
         }
     }
@@ -456,8 +498,8 @@ final class MovePacer {
         }
         let dx = x / ticks, dy = y / ticks
         ticks -= 1
-        if dx != 0 || dy != 0 { HID.shared.send("m \(dx) \(dy)"); x -= dx; y -= dy }
-        if ticks == 0 && (x != 0 || y != 0) { HID.shared.send("m \(x) \(y)"); x = 0; y = 0 }
+        if dx != 0 || dy != 0 { submit(dx, dy); x -= dx; y -= dy }
+        if ticks == 0 && (x != 0 || y != 0) { submit(x, y); x = 0; y = 0 }
     }
 }
 
