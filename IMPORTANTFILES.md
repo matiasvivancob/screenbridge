@@ -31,7 +31,7 @@ Paths relative to the repo root (`~/Github/screenbridge` on the Mac, `D:\Github\
 | `bench-run.cmd` / `bench-run.vbs` | Launched by scheduled task `sbrun`; keep |
 
 ## Docs
-`README.md`, `CHANGELOG.md`, `VERSION` (0.2.0), `docs/{ARCHITECTURE,CODECS,INSTALL,PROTOCOL,TROUBLESHOOTING,USAGE}.md` (video side; KVM not yet covered), plus `AGENTS.md`, `CLAUDE.md`, `STATUS.md`, `TODO.md`, this file.
+`README.md`, `CHANGELOG.md`, `VERSION` (0.2.0), `docs/{ARCHITECTURE,CODECS,INSTALL,PROTOCOL,TROUBLESHOOTING,USAGE}.md` (KVM covered in USAGE, ARCHITECTURE, PROTOCOL, TROUBLESHOOTING; `MOUSE.md` for mouse diagnostics), plus `AGENTS.md`, `CLAUDE.md`, `STATUS.md`, `TODO.md`, this file.
 
 ## Runtime files (outside the repo)
 | Path | Purpose |
@@ -42,7 +42,7 @@ Paths relative to the repo root (`~/Github/screenbridge` on the Mac, `D:\Github\
 | `/Library/LaunchDaemons/com.matias.vhid-bridge.plist` | OLD daemon, **disabled**; holds port 47812 if re-enabled |
 | `/usr/local/libexec/vhid-bridge` | OLD daemon binary |
 | UserDefaults `kvm.ipad`, `kvm.pcAddress` | Saved iPad position, PC address (domain: the app's bundle id) |
-| `%APPDATA%\screenbridge\kvm.json` | PC KVM config (side `right`, offset, clip, hotkey `Ctrl+Shift+Alt+Home`) |
+| `%APPDATA%\screenbridge\kvm.json` | PC KVM config (side `right`, offset, clip, hotkey `Ctrl+Shift+Alt+Home`, `ipad_side`, `ipad_screen`) |
 | `%APPDATA%\screenbridge\kvm-state.json` | PC cache of `mac_geo` and `ipad` |
 | `%APPDATA%\screenbridge\config.json`, `discovered.json` | PC settings and discovered Macs |
 | `%APPDATA%\screenbridge\bench.txt` / `bench.csv` | Switch / output of the stats log |

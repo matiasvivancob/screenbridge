@@ -7,7 +7,7 @@
 //              P <json> cached Windows mouse profile (speed, precision, x/y curves, raw, gain, stats)
 //              e <f>   session start, PC cursor crossed at fraction f of the linked Mac edge
 //              l       PC took input back      h   heartbeat (echoed); 1 s without data ends the session
-//              E <f>   iPad trip: PC pushed the bottom of its main screen at fraction f; the pointer is carried
+//              E <f>   iPad trip: PC pushed its iPad edge (kvm.json ipad_side/ipad_screen) at fraction f; carried
 //                      through the Mac to the iPad and returns to the PC (X) when Universal Control hands it back
 //              c <edge> <a> <b> <clip>   PC-facing Mac edge, linked range [a,b] of it, clipboard on/off
 //              La id,x,y;...             move Mac displays (main stays at its origin)

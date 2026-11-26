@@ -1,12 +1,13 @@
 # ScreenBridge protocol (version 1)
 
-Three channels, all on the local network. Nothing here is encrypted: use it on networks you trust.
+Four channels, all on the local network. Nothing here is encrypted: use it on networks you trust.
 
 | Channel | Transport | Direction | Port |
 |---|---|---|---|
 | Discovery | UDP broadcast | Mac → everyone | 47801 |
 | Control | TCP, newline-delimited JSON | PC ⇄ Mac | 47800 (on the Mac) |
 | Video + per-display settings | UDP | Mac → PC (and PC → Mac replies on the same socket) | PC listens on 47810 + display id |
+| KVM: mouse, keyboard, clipboard, iPad | TCP, one text line per message | PC ⇄ Mac | 47812 (on the Mac) |
 
 ## Discovery
 Every 2 seconds the Mac app broadcasts to `255.255.255.255:47801`:
@@ -127,3 +128,27 @@ pointer as hidden if it has heard nothing for 1 second.
 128×128. `hx`,`hy` is the hotspot inside the image. `id` (u16) changes whenever the pointer image changes. The Mac sends
 the current shape on `welcome` and again on every change. The PC keeps recent shapes by id and draws the one named in
 the latest state; until the named shape has arrived it keeps drawing the previous one.
+
+## KVM (TCP 47812 on the Mac)
+
+The full, current list is the header comment of `mac/Sources/KVM/KVM.swift`. One `\n`-terminated line per message.
+The Mac accepts connections only from its configured PC address. Fractions are of the bounding box of all Mac displays.
+
+| PC → Mac | Meaning |
+|---|---|
+| `e f` | the PC cursor crossed onto the Mac at fraction `f` of the linked edge; input follows |
+| `m dx dy`, `b n 0/1`, `w v h`, `k usage 0/1`, `C usage 0/1`, `r` | motion, button, wheel, key, consumer key, release all |
+| `l` / `h` | the PC took input back / heartbeat (1 s; 3 s of silence ends the session) |
+| `E f` | iPad jump: the PC pushed its configured iPad edge at fraction `f` |
+| `P <json>` | the PC's Windows mouse profile (speed, precision curve, raw, gain) |
+| `c edge a b clip`, `La id,x,y;...` | linked Mac edge and range, clipboard on/off; move Mac displays |
+| `t <base64>` | clipboard: text, PNG or a `KVMFILES` container (up to 8 MB) |
+
+| Mac → PC | Meaning |
+|---|---|
+| `x f` | pointer pushed back through the linked edge at `f`: return to the PC |
+| `l` / `h` | session ended / heartbeat echo |
+| `X` | the iPad trip ended (or failed) |
+| `g x,y,w,h,id;...` | Mac displays, on connect and on change |
+| `Li id edge f` | where the iPad is (learned from Universal Control) |
+| `t <base64>` | clipboard |

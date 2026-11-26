@@ -58,20 +58,29 @@ The title bar shows live numbers, for example `60 fps · Mac encode 12.8 ms (max
 Saved settings are picked up within a couple of seconds: a display that is on is rebuilt if its size or monitor changed;
 stream settings, including cursor overlay, apply to the next display you turn on. The F10 menu changes a running display immediately but isn't saved.
 
-## Sharing the mouse and keyboard
+## Keyboard, mouse and clipboard (KVM)
 
-ScreenBridge only moves pixels. Move the pointer onto the Mac's extra displays with the tool you already use
-(Synergy, Deskflow, Barrier, a KVM).
+The PC's mouse and keyboard can drive the Mac, and through Universal Control an iPad next to the Mac. Don't run
+Synergy or KvmBridge at the same time.
 
-With Synergy, the Mac is one screen in the layout no matter how many virtual displays it has. While extending,
-you usually want the pointer to stay on the Mac: use Synergy's *lock cursor to screen* hotkeys, for example
+**Turn it on:** tray → Settings… → **KVM**.
 
-```
-keystroke(control+alt+F11) = switchToScreen(Mac), lockCursorToScreen(on)
-keystroke(control+alt+F12) = lockCursorToScreen(off), switchToScreen(PC)
-```
+| Tab | Setting |
+|---|---|
+| Layout | **Share this PC's keyboard and mouse with the Mac**, the Mac's address (`auto` follows the discovered Mac) and port 47812, **Pointer speed on the Mac**. Drag the Mac block next to your monitors; the green line is the linked edge. **Jump to the iPad from**: a PC screen and side (bottom, top, left, right or off); the purple line shows it. **Arrange the Mac's own screens** moves the Mac displays (sent to the Mac). |
+| Keys | Which PC key sends Control, Option and Command. **Switch-computer hotkey** (default Ctrl+Shift+Alt+Home) brings the Mac screens up and the input to the Mac; press it again to come back. Pause/Break always brings input back to the PC. |
+| Clipboard | **Share the clipboard with the Mac**: text, images (PNG) and files up to 8 MB. |
 
-Use your own screen names, and check your Synergy version's documentation for the exact syntax.
+**Using it:**
+- Push the pointer through the green edge to move onto the Mac; push back through the same Mac edge to return.
+  The Mac's screen viewers come up fullscreen when you cross and minimize when you return.
+- Push the purple edge for about half a second to go straight to the iPad. The first time, cross from the Mac to the
+  iPad once so the Mac learns where the iPad sits; it re-learns by itself if the arrangement changes.
+- Mac menu → **Network** pins ScreenBridge to one network interface (Automatic by default). Keep the PC's Mac address `auto`.
+
+**On the Mac, the first time:** approve **Input Helper** in System Settings → General → Login Items, and grant Input
+Monitoring and Accessibility (the menu shows an item for each until done). The Karabiner DriverKit VirtualHIDDevice
+driver must be installed and active.
 
 ## Files
 
@@ -79,4 +88,8 @@ Use your own screen names, and check your Synergy version's documentation for th
 |---|---|
 | `%APPDATA%\ScreenBridge\config.json` | PC settings and this PC's id |
 | `%APPDATA%\ScreenBridge\discovered.json` | Macs heard on the network |
+| `%APPDATA%\ScreenBridge\kvm.json` | KVM settings (`ipad_side`, `ipad_screen`, hotkey, keys, clipboard) |
+| `%APPDATA%\ScreenBridge\kvm-state.json` | Last Mac display layout and iPad position, cached for the Layout tab |
 | Mac: `defaults read com.matiasvivancob.screenbridge allowedPCs` | PCs allowed on this Mac |
+| Mac: `defaults read com.matiasvivancob.screenbridge kvm.ipad` | Where the Mac thinks the iPad is (display id, edge, fraction) |
+| Mac: `~/Library/Logs/ScreenBridge.log` | Mac log (KVM, displays, encoder) |

@@ -24,7 +24,7 @@ Ordered roughly by value. Tick or delete items as they finish and mirror the res
 - [ ] Measure PC decode/present latency per display; consider removing the 6 ms `MovePacer`.
 
 ## Cleanup and docs
-- [ ] Update `docs/PROTOCOL.md`, `ARCHITECTURE.md`, `USAGE.md`, `TROUBLESHOOTING.md` for the unified KVM, the helper, the iPad trip (`E`/`X`) and the port clash.
+- [x] Update docs for the unified KVM, the helper, the iPad trip (`E`/`X`) and the port clash (2026-11-26). Left: stale header lines 1–2 of PC `kvm.rs`.
 - [ ] Commit the five agent docs (needs owner OK).
 - [ ] Merge or reconcile `kvm-pc` and `unified`; decide what goes to `main`. Don't push without asking.
 - [ ] Update memory `screenbridge_app.md` (display settings and benchmarks, pacing, LAN ssh note, port clash, log paths, `bench.txt`, iPad trip protocol, display ids change on restart).

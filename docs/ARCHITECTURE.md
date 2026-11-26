@@ -3,7 +3,7 @@
 ## Goal
 
 Make a Windows PC's monitors behave like extra displays of a Mac, as cheaply and with as little latency as possible,
-without touching how mouse and keyboard are shared.
+and drive the Mac (and an iPad beside it) with the PC's mouse and keyboard.
 
 ## Data path
 
@@ -29,6 +29,11 @@ queues in between: a frame is shown as soon as it is decoded.
 | `Screen.swift` | One virtual display: create, capture, encode, packetize; applies the viewer's live settings |
 | `CGVirtualDisplay.h` | Declarations of the private CoreGraphics classes, imported through the bridging header |
 | `softenc.c/.h` | AV1 (SVT-AV1) and VP9 (libvpx) behind a 4-function C API; the libraries are `dlopen`ed from the app bundle |
+| `KVM/KVM.swift` | KVM server (TCP 47812): sessions, lease, push-back to the PC, iPad trips, `MovePacer`; protocol in its header |
+| `KVM/HID.swift`, `HIDHelper/main.cpp` | Client and root helper (`screenbridge-hid`) that turn KVM input into real HID reports |
+| `KVM/Layout.swift`, `KVM/Clipboard.swift` | Display geometry and edges; clipboard sync |
+| `KVM/MouseBench.swift`, `KVM/WindowsMouse.swift` | Mouse diagnostics; mapping of the PC's Windows mouse profile |
+| `Mouse/*.swift` | Per-device speed, scroll reverse, middle-drag scroll, gestures, Dock swipes |
 
 Decisions worth knowing:
 
@@ -51,6 +56,7 @@ Decisions worth knowing:
 | `video.rs` | Media Foundation decoder wrapper and D3D11 video-processor/swapchain presenter |
 | `settings.rs` | egui settings window (separate process, so the tray never loads a GUI toolkit) |
 | `config.rs` | Config file, monitor enumeration, discovered Macs |
+| `kvm.rs` | KVM: low-level mouse/keyboard hooks, raw input, edge crossing, iPad jump, clipboard, reconnect |
 
 Decisions worth knowing:
 
@@ -69,9 +75,28 @@ Decisions worth knowing:
 - **Late/damaged frames are dropped, not waited for**: any gap marks the stream "needs keyframe" and requests one.
 - **PC → Mac settings are replayed** whenever the sender's address changes, so a restarted Mac picks up the viewer's choices.
 
+## KVM (keyboard, mouse, clipboard, iPad)
+
+```
+PC hooks ──▶ TCP 47812 ──▶ KVM.swift ──▶ MovePacer ──▶ HID helper ──▶ Karabiner virtual HID ──▶ macOS ──▶ Universal Control ──▶ iPad
+```
+
+- **The PC decides when to cross.** Low-level hooks watch the cursor; at the linked edge it sends `e f`, parks its own
+  cursor and streams raw mouse counts (`m dx dy`), buttons, wheel and keys. Pushing back through the Mac's linked edge
+  sends `x f` and the PC takes over again. A 3 s lease returns input to the Mac if the PC goes quiet.
+- **Real HID on the Mac.** Events go to a root helper over a unix socket and come out of the Karabiner DriverKit
+  virtual keyboard/mouse, so macOS, apps and Universal Control treat them as hardware. `MovePacer` spreads each motion
+  packet over the gap since the previous one (2 ms ticks), so 125 Hz input from the PC doesn't look jerky.
+- **Same feel as on Windows.** The PC sends its Windows mouse profile (`P`) and the Mac sets its pointer gain from it.
+- **iPad jump.** Pushing a chosen PC edge (`ipad_side`/`ipad_screen` in `kvm.json`) sends `E f`. The Mac warps to the
+  edge where the iPad sits and pushes until Universal Control takes the pointer; `X` tells the PC when it comes back.
+  The Mac learns the iPad's edge from Universal Control crossings (only edges with no display beyond them); if a trip
+  fails on that edge it tries every other free edge and learns the one that works.
+- **Clipboard** (optional): text, PNG and files up to 8 MB, as base64 in `t` lines. Contents are never logged.
+
 ## Protocol
 
-[PROTOCOL.md](PROTOCOL.md). Three channels: UDP discovery broadcast, TCP JSON control, UDP video with a text back channel.
+[PROTOCOL.md](PROTOCOL.md). Four channels: UDP discovery broadcast, TCP JSON control, UDP video with a text back channel, TCP KVM lines.
 
 ## Security model
 
@@ -89,7 +114,7 @@ packets (the header is already fixed-size), and sign the control messages.
 
 - Encoder latency (11–14 ms on an M1 Pro) dominates. Not reduced by codec, resolution, rate control, speed priority or a keep-warm frame.
   Not explained: synthetic frames encode in ~1.7 ms in a benchmark with the same settings.
-- The cursor is baked into the video. Sending it as a separate overlay would remove the encode path from pointer feedback.
-- No audio. No clipboard. No input (by design).
+- No audio.
+- The KVM link is plain TCP, limited only to the configured PC address.
 - Forward error correction: not needed on wired gigabit in testing; would help on Wi-Fi.
 - Signing and notarization (Apple Developer ID, a Windows code-signing certificate) for friction-free installs.

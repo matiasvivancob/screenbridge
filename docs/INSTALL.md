@@ -9,7 +9,7 @@ Ethernet on both is strongly recommended; Wi-Fi works but adds delay and stutter
 |---|---|
 | Mac | macOS 13 or later. Developed and tested on macOS 27.2 with an M1 Pro; other versions are untested. |
 | PC | Windows 10 version 2004 or later, or Windows 11. A GPU that can decode H.264 in hardware (any GPU from the last decade). HEVC, AV1 and VP9 additionally need Microsoft's *HEVC Video Extensions*, *AV1 Video Extension* and *VP9 Video Extensions* from the Microsoft Store (H.264 needs nothing). AV1 also needs a GPU with AV1 decode. |
-| Network | Same subnet. UDP ports 47801 (discovery) and 47810+ (video), TCP 47800 (control). |
+| Network | Same subnet. UDP ports 47801 (discovery) and 47810+ (video), TCP 47800 (control), TCP 47812 (keyboard/mouse). |
 
 ## 1. Mac
 
@@ -21,6 +21,8 @@ Ethernet on both is strongly recommended; Wi-Fi works but adds delay and stutter
 3. macOS asks for **Screen Recording** permission. Click **Open System Settings**, switch ScreenBridge on, then quit and reopen ScreenBridge.
    (This is how the Mac is allowed to capture its virtual displays. ScreenBridge only captures its own virtual displays.)
 4. Optional: menu bar icon → **Open at Login**.
+5. Only for keyboard/mouse sharing: install and activate the Karabiner DriverKit VirtualHIDDevice driver, then approve
+   **Input Helper** in System Settings → General → Login Items and grant Input Monitoring and Accessibility when asked.
 
 A small display icon appears in the menu bar. It has no Dock icon.
 

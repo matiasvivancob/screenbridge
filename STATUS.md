@@ -3,7 +3,7 @@
 Last updated: 2026-11-26. Update this whenever state changes.
 
 ## Git state
-- Mac, branch `unified`: HEAD "KVM: mouse profile and bench, adaptive pacer, iPad trip fallback". Clean.
+- Mac, branch `unified`: HEAD "Docs: describe the unified KVM and iPad jump". Clean.
 - PC (`D:\Github\screenbridge`, branch `kvm-pc`): HEAD `2cdb740` "KVM: configurable iPad jump edge, mouse profile, raw-input fix". Untracked there: `docs/trailer-script.md`, `windows/bench-run.cmd`, `bench-run.vbs`. (`bench-run.*` are needed by the `sbrun` scheduled task.)
 - Nothing pushed anywhere. The two branches are unmerged.
 
@@ -51,7 +51,7 @@ Mouse/keyboard/iPad dead, screens fine, even after reboot. Cause: old LaunchDaem
 5. `startTrip` timer (10 ms ticks, up to 1.5 s) stops on the next tick after Universal Control takes over; may send a few extra `m 0 6`. Races between `ucChanged`, `end()` and the timer are plausible.
 6. Protocol is plain TCP, restricted only by source IP (`kvm.pcAddress`, default `192.168.1.97`). No auth/encryption.
 7. Log noise: `announce failed: Network is unreachable / Can't assign requested address` (every minute during network loss); `PrioritizeEncodingSpeedOverQuality rejected (-12900)` on every start.
-8. `docs/PROTOCOL.md`, `ARCHITECTURE.md`, `USAGE.md` pre-date the unified KVM and don't describe it (the KVM.swift header does).
+8. ~~Docs pre-date the KVM~~ Fixed 2026-11-26. Left: PC `kvm.rs` header still says it drives "the Mac's vhid-bridge daemon" / "Port of KvmBridge.cs".
 9. Two `Karabiner-Core-Service` processes were seen (pids from boot and from the user session) while Karabiner-Elements is still installed; not investigated.
 10. Lock/sleep/wake paths untested (owner won't test them). Lease/heartbeat (1 s) is the only protection.
 
@@ -64,7 +64,7 @@ PC was unreachable over ssh (no route to host) when this file was written; PC-si
 
 ## 2026-11-19: mouse tooling (deployed on both machines, uncommitted)
 - PC: raw input only feeds `ACC` when `cfg.raw` (before, non-raw mode summed raw counts + accelerated deltas); `--mouse-profile` capture (task `sbprofile`); cached `P <json>` after `e`; `mouse,…` rows in `bench.csv` while `bench.txt` exists (off since 2026-11-26).
-- Mac: `MouseBench` (pref `kvm.bench`, on now) logs per-second `mouse bench:` lines + `~/Library/Logs/ScreenBridge-mouse.csv` (off since 2026-11-26); `P` → `kvm.pcMouse`, `kvm.gain`, virtual-pointer profile via `pointerProfile(fromWindows:)`. See docs/MOUSE.md.
+- Mac: `MouseBench` (pref `kvm.bench`) logs per-second `mouse bench:` lines + `~/Library/Logs/ScreenBridge-mouse.csv` (off since 2026-11-26); `P` → `kvm.pcMouse`, `kvm.gain`, virtual-pointer profile via `pointerProfile(fromWindows:)`. See docs/MOUSE.md.
 - Profiles captured (Naga Trinity and Naga Pro, different USB hubs/root hubs, Synapse at 500 and 1000 Hz, with and without 1 ms timers): **always 125 events/s, gap median 8.1 ms**. Mac bench p50 8.3 ms matches. The skipping is the PC delivering 125 Hz (Synapse 4 / Razer driver / USB path), not the app or the network. Open: why; see TODO.
 - PC profile stats now include `gap_p10_ms` and `devices` (raw-input device path + count); capture and remote flush loop opt out of Win11 timer coalescing (`precise_timers()`; no effect on the cadence).
 - Mac `MovePacer` spreads each delta over the measured arrival gap (1–4 × 2 ms) instead of fixed 3 ticks (installed; owner: "feels better"). `P` applied on crossing: `kvm: PC mouse … speed 10, precision`, `kvm.gain` = 2.03.

@@ -3,8 +3,8 @@
 Use the monitors of a Windows PC as extra displays for a Mac, over your local network.
 
 The Mac creates virtual displays and streams them (H.264, HEVC, AV1 or VP9) to full-screen, view-only windows on the PC.
-Your mouse and keyboard keep working through whatever you already use to share them between the two computers
-(Synergy, Deskflow, a KVM...): ScreenBridge never sends input.
+It also shares the PC's mouse, keyboard and clipboard with the Mac, and through Universal Control with an iPad:
+push the pointer off the PC's linked edge and it continues on the Mac.
 
 ```
   MacBook                                         Windows PC
@@ -12,6 +12,8 @@ Your mouse and keyboard keep working through whatever you already use to share t
   │ ScreenBridge (menu bar)   │ ◀── control ──── │ ScreenBridge (tray)       │
   │ virtual display 1 ───────────── video ─────▶ │ viewer → monitor 1        │
   │ virtual display 2 ───────────── video ─────▶ │ viewer → monitor 2        │
+  │ KVM (TCP 47812) ◀───── mouse, keys, clip ───── │ hooks (kvm.rs)            │
+  │   └▶ HID helper ─▶ macOS ─▶ Universal Control ─▶ iPad                      │
   └───────────────────────────┘                  └───────────────────────────┘
 ```
 
@@ -42,6 +44,8 @@ In each viewer window: **F11** fullscreen/window, **F10** or right-click for the
 (bitrate, codec, frame rate...), **Alt+F4** close. Window title shows live fps, latency and bitrate.
 
 **Settings…** in the tray menu picks the Mac, how many displays, their resolution, which monitor each one uses, and the stream quality.
+Its **KVM** tab turns on keyboard/mouse sharing, places the Mac next to your monitors, sets where the PC jumps straight to
+the iPad, and the switch-computer hotkey. See [docs/USAGE.md](docs/USAGE.md#keyboard-mouse-and-clipboard-kvm).
 
 More: [docs/CODECS.md](docs/CODECS.md) · [docs/USAGE.md](docs/USAGE.md) · [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) · [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) · [docs/PROTOCOL.md](docs/PROTOCOL.md)
 
@@ -65,7 +69,8 @@ single-encoder ceiling ([details](docs/CODECS.md)). Network time on wired gigabi
   A macOS update could break it, and it rules out the Mac App Store.
 - **No encryption, no per-stream authentication.** Use it on networks you trust. A PC must be approved once on the Mac.
 - **Chroma 4:2:0.** Like every hardware-encoded stream: thin colored text is slightly softer than native.
-- **Cursor is part of the video**, so it has the same latency as the rest of the picture.
+- **Keyboard/mouse sharing needs extra pieces on the Mac:** the Karabiner DriverKit VirtualHIDDevice driver and
+  ScreenBridge's root input helper (approved once in Login Items). Its TCP link only accepts the configured PC address.
 - **Not signed or notarized** (see INSTALL.md for opening it).
 
 ## Build from source
@@ -80,9 +85,9 @@ set SB_MAC_HOST=user@mac && scripts\release.ps1   # both, building the Mac side 
 
 | | |
 |---|---|
-| `mac/` | Swift menu-bar app: virtual displays, ScreenCaptureKit, VideoToolbox, control server |
-| `windows/` | Rust tray app, viewers (Media Foundation + Direct3D 11), egui settings window |
+| `mac/` | Swift menu-bar app: virtual displays, ScreenCaptureKit, VideoToolbox, control server, KVM, mouse features; `HIDHelper/` root input helper |
+| `windows/` | Rust tray app, viewers (Media Foundation + Direct3D 11), egui settings window, KVM hooks (`kvm.rs`) |
 | `installer/` | Inno Setup script |
 | `scripts/` | build, release and installer test scripts |
 | `tools/test_sender.py` | streams a test pattern to a viewer, no Mac needed (`screenbridge.exe --view PORT N`) |
-| `docs/` | install, usage, troubleshooting, architecture, protocol |
+| `docs/` | install, usage, troubleshooting, architecture, protocol, codecs, mouse diagnostics |

@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased (branches `unified` + `kvm-pc`)
+
+- **KVM:** the PC's mouse, keyboard, media keys and clipboard drive the Mac over TCP 47812 (replaces Synergy/KvmBridge),
+  through a root HID helper and the Karabiner virtual HID driver, so Universal Control carries them on to an iPad.
+- Jump from a PC edge straight to the iPad; the edge (screen and side, or off) is set in Settings → KVM → Layout.
+  The Mac learns the iPad's edge and falls back to every free edge if a jump fails.
+- Raw mouse input on the PC, Windows mouse profile applied on the Mac, adaptive move pacing for 125 Hz mice.
+- Mouse features in the Mac app: per-device speed, scroll reverse, middle-drag scroll, gestures, Dock swipes.
+- Stable display identity per PC monitor; Mac menu → Network to pin an interface.
+- Diagnostics: mouse bench on both ends (docs/MOUSE.md).
+
 ## 0.2.0 (2026-10-11)
 
 - Optional cursor overlay (on by default on Windows): draw the Mac pointer over the latest video frame for lower pointer lag, switchable per viewer with F10.

@@ -54,6 +54,24 @@ an update, remove it from the list with **−** and add it again.
 
 Quit ScreenBridge from the menu bar. The displays belong to the app and disappear with it.
 
+## Mouse and keyboard don't move onto the Mac
+
+- Is ScreenBridge running on the PC (tray icon) and is **KVM → Share this PC's keyboard and mouse** on?
+- The Mac log (`~/Library/Logs/ScreenBridge.log`) should show `kvm: listening on 47812` and `kvm: PC connected`.
+  No `listening` line: something else holds port 47812 (`lsof -iTCP:47812 -sTCP:LISTEN`), for example an old
+  `vhid-bridge` daemon.
+- The Mac menu shows **Allow Input Helper in Login Items…** or **Grant Input Monitoring & Accessibility…**: do it.
+- KVM → Layout → Mac address should be `auto`; a fixed IP breaks when the Mac changes network interface.
+- Synergy or KvmBridge running at the same time fight for the mouse. Quit them.
+
+## The jump to the iPad doesn't work
+
+- The purple edge in KVM → Layout is where to push; side **off** disables it. Keep pushing for about half a second.
+- The Mac log shows `kvm: iPad trip at …` for each try. `Universal Control didn't take over` means no free Mac edge
+  led to the iPad: check that Universal Control is on and the iPad is awake, unlocked and nearby, then move the pointer
+  from the Mac onto the iPad once so the Mac learns its edge (`kvm: iPad learned at …` appears after a successful jump).
+- `iPad trip without a known iPad` on old builds, or no iPad block in the Layout tab: cross from the Mac to the iPad once.
+
 ## Starting over
 
 - PC: quit from the tray, delete `%APPDATA%\ScreenBridge`, start again (a new id is generated, so the Mac asks again).
@@ -61,5 +79,6 @@ Quit ScreenBridge from the menu bar. The displays belong to the app and disappea
 
 ## Logs
 
-Mac: Console.app → search "ScreenBridge", or `log show --last 5m --predicate 'process == "ScreenBridge"'`.
+Mac: `~/Library/Logs/ScreenBridge.log` (KVM, displays, encoder), or Console.app → search "ScreenBridge".
+Mouse timing: see [MOUSE.md](MOUSE.md).
 PC: run `set SB_VERBOSE=1 && "C:\Program Files\ScreenBridge\screenbridge.exe" --view 47810 0` from a terminal to print a viewer's statistics.
