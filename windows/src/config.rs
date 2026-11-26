@@ -114,7 +114,7 @@ impl Default for Config {
             mbps: 30,
             fps: 60,
             speed: false,
-            low_latency_rc: true,
+            low_latency_rc: false, // ~7 ms vs 9.5 ms Mac encode (STATUS 2026-11-15)
             cursor_overlay: true,
         }
     }

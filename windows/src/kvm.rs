@@ -1,5 +1,6 @@
-//! KVM: drives the Mac (and, through Universal Control, the iPad) with this PC's mouse and keyboard via the Mac's
-//! vhid-bridge daemon, which replays them as real HID. Port of KvmBridge.cs; the wire protocol is byte-identical.
+//! KVM: drives the Mac (and, through Universal Control, the iPad) with this PC's mouse and keyboard via the Mac
+//! ScreenBridge app (`KVM.swift`, port 47812), which replays them as real HID through its root helper. The protocol
+//! is documented in the `KVM.swift` header and docs/PROTOCOL.md; "the daemon" below means that app.
 //!
 //! To the daemon (TCP, one line each): m dx dy | b n 0/1 | w v h | k usage 0/1 | C usage 0/1 (consumer page) |
 //! e f [display x y] (crossed onto the Mac at fraction f of its linked edge; with the computer-switch hotkey, at
@@ -19,7 +20,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU32, AtomicU64, Ordering::SeqCst};
@@ -70,11 +71,19 @@ pub struct KvmCfg {
     /// iPad: top, bottom, left, right or off.
     pub ipad_side: String,
     pub ipad_screen: Option<usize>,
+    /// Crossing the linked edge switches computers (both ways); off = only the hotkey and Pause/Break.
+    pub edge_continuity: bool,
+    /// With edge continuity off, the purple iPad edge still jumps.
+    pub ipad_without_edge: bool,
+    /// Edge crossings and returns raise/minimize the viewers; the hotkey always does.
+    pub screen_change: bool,
+    /// Raw motion send interval while remote, ms (1 = 1000 Hz).
+    pub poll_ms: u64,
 }
 
 impl Default for KvmCfg {
     fn default() -> Self {
-        KvmCfg { enabled: false, host: "192.168.1.104".into(), port: 47812, gain: 1.0, raw: true, clip: true, side: "bottom".into(), offset: None, mods: [0, 2, 1], hotkey: "Ctrl+Shift+Alt+Home".into(), ipad_side: "bottom".into(), ipad_screen: None }
+        KvmCfg { enabled: false, host: "auto".into(), port: 47812, gain: 1.0, raw: true, clip: true, side: "bottom".into(), offset: None, mods: [0, 2, 1], hotkey: "Ctrl+Shift+Alt+Home".into(), ipad_side: "bottom".into(), ipad_screen: None, edge_continuity: true, ipad_without_edge: false, screen_change: true, poll_ms: 1 }
     }
 }
 
@@ -310,6 +319,8 @@ pub struct Link {
     /// The screen whose `ipad_side` jumps to the iPad.
     pub ipad: Rect,
     pub ipad_side: String,
+    pub edge_continuity: bool,
+    pub ipad_edge_ok: bool,
     /// Where the PC cursor waits while the Mac has the input: the middle of the primary monitor.
     park: (i32, i32),
 }
@@ -342,7 +353,7 @@ pub fn build(cfg: &KvmCfg, geo: &str, monitors: &[Monitor]) -> Link {
     let main = monitors.iter().position(|m| m.primary).and_then(|i| mons.get(i)).or(mons.first()).copied().unwrap_or_default();
     Link {
         edge: cfg.side.clone(),
-        line: format!("c {me} {a:.4} {b:.4} {}", cfg.clip as i32),
+        line: format!("c {me} {a:.4} {b:.4} {} {}", cfg.clip as i32, cfg.edge_continuity as i32),
         desc,
         o0,
         o1,
@@ -351,6 +362,8 @@ pub fn build(cfg: &KvmCfg, geo: &str, monitors: &[Monitor]) -> Link {
         ok,
         ipad: cfg.ipad_screen.and_then(|i| mons.get(i)).copied().unwrap_or(main),
         ipad_side: cfg.ipad_side.clone(),
+        edge_continuity: cfg.edge_continuity,
+        ipad_edge_ok: cfg.edge_continuity || cfg.ipad_without_edge,
         mons,
         park: (main.x + main.w / 2, main.y + main.h / 2),
     }
@@ -365,7 +378,7 @@ static LINK: LazyLock<RwLock<Arc<Link>>> = LazyLock::new(|| RwLock::new(Arc::new
 static FORCE: AtomicBool = AtomicBool::new(false);
 static REMOTE: AtomicBool = AtomicBool::new(false);
 static CONNECTED: AtomicBool = AtomicBool::new(false);
-static STREAM: Mutex<Option<TcpStream>> = Mutex::new(None);
+static STREAM: Mutex<Option<Arc<TcpStream>>> = Mutex::new(None);
 static LAST_RX: AtomicU64 = AtomicU64::new(0);
 /// Accumulated motion, flushed every 4 ms; also the lock that keeps a click from overtaking the move before it.
 static ACC: Mutex<(f64, f64)> = Mutex::new((0.0, 0.0));
@@ -378,6 +391,17 @@ static NOTIFY: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
 /// Blocked motion events report Windows' own accelerated position relative to this point.
 static PARK_X: AtomicI32 = AtomicI32::new(0);
 static PARK_Y: AtomicI32 = AtomicI32::new(0);
+/// Copies of cfg raw/gain/poll_ms for the raw-input and hook paths (no lock per event).
+static RAW_MODE: AtomicBool = AtomicBool::new(true);
+static GAIN_BITS: AtomicU64 = AtomicU64::new(0x3FF0_0000_0000_0000); // 1.0
+static POLL_MS: AtomicU64 = AtomicU64::new(1);
+static LAST_FLUSH_US: AtomicU64 = AtomicU64::new(0);
+
+fn sync_fast(c: &KvmCfg) {
+    RAW_MODE.store(c.raw, SeqCst);
+    GAIN_BITS.store(c.gain.to_bits(), SeqCst);
+    POLL_MS.store(c.poll_ms.clamp(1, 16), SeqCst);
+}
 
 // Hook-thread messages. WM_LEAVE wParam 1 = tell the Mac; WM_RETURN wParam = f * 1e6.
 const WM_LEAVE: u32 = WM_APP + 1;
@@ -387,9 +411,14 @@ const WM_BACK: u32 = WM_APP + 4;
 // Clipboard window: payloads waiting in CLIP_IN.
 const WM_CLIP_IN: u32 = WM_APP + 1;
 
+static T0: LazyLock<Instant> = LazyLock::new(Instant::now);
+
 fn now_ms() -> u64 {
-    static T0: LazyLock<Instant> = LazyLock::new(Instant::now);
     T0.elapsed().as_millis() as u64
+}
+
+fn now_us() -> u64 {
+    T0.elapsed().as_micros() as u64
 }
 
 fn cfg() -> std::sync::RwLockReadGuard<'static, KvmCfg> {
@@ -483,6 +512,7 @@ fn apply(force: bool) {
 
 /// New settings (from kvm.json or the tray); acts on what changed.
 fn reload(new: KvmCfg) {
+    sync_fast(&new);
     let old = std::mem::replace(&mut *CFG.write().unwrap(), new.clone());
     if old == new {
         return;
@@ -731,7 +761,9 @@ fn hold_local(h: &mut Hooks) {
 /// Cursor pushed through the edge at pos.
 fn enter_at(h: &mut Hooks, l: &Link, pos: i32) {
     let f = ((pos as f64 - l.mac_start) / l.mac_len).clamp(0.0, 1.0);
-    show_viewers(true);
+    if cfg().screen_change {
+        show_viewers(true);
+    }
     enter(h, format!("e {f:.4}"));
 }
 
@@ -771,14 +803,24 @@ fn leave(h: &mut Hooks, tell_mac: bool) {
         for &b in &h.buttons {
             post(format!("b {b} 0"));
         }
+        post("r".into());
         post("l".into());
     }
     REMOTE.store(false, SeqCst);
-    show_viewers(false);
+    if cfg().screen_change {
+        show_viewers(false);
+    }
     hide_cursor(false);
     h.down.clear();
     h.buttons.clear();
     h.held.clear();
+    h.wheel_v = 0;
+    h.wheel_h = 0;
+    if !on_default_desktop() {
+        // lock/UAC desktop: the hook won't see these keys go up. (`hot` stays otherwise: switch() sets it, then leaves.)
+        h.phys.clear();
+        h.hot = false;
+    }
     notify();
 }
 
@@ -800,6 +842,7 @@ unsafe extern "system" fn mouse_proc(n: i32, w: WPARAM, l: LPARAM) -> LRESULT {
             if !REMOTE.load(SeqCst) {
                 let l = link();
                 if msg == WM_MOUSEMOVE
+                    && l.edge_continuity
                     && enabled()
                     && CONNECTED.load(SeqCst)
                     && let Some(pos) = at_edge(&l, m.pt)
@@ -809,6 +852,7 @@ unsafe extern "system" fn mouse_proc(n: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                     return LRESULT(1);
                 }
                 if msg == WM_MOUSEMOVE
+                    && l.ipad_edge_ok
                     && enabled()
                     && CONNECTED.load(SeqCst)
                     && let Some(f) = ipad_push(h, &l, m.pt)
@@ -831,6 +875,9 @@ unsafe extern "system" fn mouse_proc(n: i32, w: WPARAM, l: LPARAM) -> LRESULT {
             let x = (m.mouseData >> 16) as i16 as i32;
             let (b, press) = match msg {
                 WM_MOUSEMOVE => {
+                    if RAW_MODE.load(SeqCst) {
+                        return LRESULT(1); // raw_proc sends the motion
+                    }
                     // pt = parked cursor + Windows-accelerated delta (pointer speed and precision settings), like
                     // Synergy. The delta is relative to where the cursor really is; if something moved it off the
                     // park point, put it back.
@@ -1081,27 +1128,28 @@ fn switch(h: &mut Hooks) {
 
 /// (Re)installs the hooks so ours sit in front of other programs' (Synergy, ...) in the chain; none while disabled.
 fn hook(h: &mut Hooks) {
+    // New hooks go in before the old ones come out: no gap where a key-up could miss us.
     unsafe {
-        if !h.mouse.is_invalid() {
-            _ = UnhookWindowsHookEx(h.mouse);
-        }
-        if !h.key.is_invalid() {
-            _ = UnhookWindowsHookEx(h.key);
-        }
+        let (old_m, old_k) = (h.mouse, h.key);
         h.mouse = HHOOK::default();
         h.key = HHOOK::default();
-        if !enabled() {
-            return;
+        if enabled() {
+            let inst = GetModuleHandleW(None).ok().map(|m| HINSTANCE(m.0));
+            h.mouse = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), inst, 0).unwrap_or_default();
+            h.key = SetWindowsHookExW(WH_KEYBOARD_LL, Some(key_proc), inst, 0).unwrap_or_default();
         }
-        let inst = GetModuleHandleW(None).ok().map(|m| HINSTANCE(m.0));
-        h.mouse = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), inst, 0).unwrap_or_default();
-        h.key = SetWindowsHookExW(WH_KEYBOARD_LL, Some(key_proc), inst, 0).unwrap_or_default();
+        if !old_m.is_invalid() {
+            _ = UnhookWindowsHookEx(old_m);
+        }
+        if !old_k.is_invalid() {
+            _ = UnhookWindowsHookEx(old_k);
+        }
     }
 }
 
 /// Raw mouse counts (WM_INPUT) while the Mac has the input: one count is one count, no Windows pointer curve.
 unsafe extern "system" fn raw_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
-    if msg == WM_INPUT && (CAPTURING.load(SeqCst) || (REMOTE.load(SeqCst) && cfg().raw)) {
+    if msg == WM_INPUT && (CAPTURING.load(SeqCst) || (REMOTE.load(SeqCst) && RAW_MODE.load(SeqCst))) {
         let mut buf = [0u64; 12]; // RAWINPUT is 48 bytes on x64; u64 keeps it aligned
         let mut size = size_of_val(&buf) as u32;
         let n = unsafe { GetRawInputData(HRAWINPUT(l.0 as _), RID_INPUT, Some(buf.as_mut_ptr().cast()), &mut size, size_of::<RAWINPUTHEADER>() as u32) };
@@ -1117,11 +1165,17 @@ unsafe extern "system" fn raw_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                     let h = r.header.hDevice.0 as isize;
                     match d.iter_mut().find(|e| e.0 == h) { Some(e) => e.1 += 1, None => d.push((h, 1)) }
                 }
-                if !REMOTE.load(SeqCst) || !cfg().raw { return unsafe { DefWindowProcW(hwnd, msg, w, l) }; }
-                let g = cfg().gain;
+                if !REMOTE.load(SeqCst) || !RAW_MODE.load(SeqCst) { return unsafe { DefWindowProcW(hwnd, msg, w, l) }; }
+                let g = f64::from_bits(GAIN_BITS.load(SeqCst));
                 let mut a = ACC.lock().unwrap();
                 a.0 += m.lLastX as f64 * g;
                 a.1 += m.lLastY as f64 * g;
+                // Send now (1000 Hz) or once per poll_ms; the flusher sends what's left.
+                let (poll, now) = (POLL_MS.load(SeqCst), now_us());
+                if poll <= 1 || now.saturating_sub(LAST_FLUSH_US.load(SeqCst)) >= poll * 1000 - 200 {
+                    flush_motion(&mut a);
+                    LAST_FLUSH_US.store(now, SeqCst);
+                }
             }
         }
     }
@@ -1196,14 +1250,16 @@ fn reader() {
             && let Ok(w) = s.try_clone()
         {
             let _ = s.set_nodelay(true);
-            *STREAM.lock().unwrap() = Some(w);
+            let _ = s.set_write_timeout(Some(Duration::from_secs(2))); // a stuck Mac fails the write, not the sender
+            *STREAM.lock().unwrap() = Some(Arc::new(w));
             LAST_RX.store(now_ms(), SeqCst);
             CONNECTED.store(true, SeqCst);
             enqueue(link().line.clone()); // layout + clipboard switch for the Mac
             notify();
             let mut rd = BufReader::new(s);
             let mut buf = Vec::new();
-            while matches!(rd.read_until(b'\n', &mut buf), Ok(n) if n > 0) {
+            // Lines are capped at 12 MB (clipboard is 8 MB before base64); a longer one drops the link.
+            while matches!(rd.by_ref().take(12_000_000).read_until(b'\n', &mut buf), Ok(n) if n > 0) && buf.ends_with(b"\n") {
                 LAST_RX.store(now_ms(), SeqCst);
                 let line = String::from_utf8_lossy(&buf);
                 on_line(line.trim_end_matches(['\r', '\n']));
@@ -1259,7 +1315,8 @@ fn sender(rx: Receiver<String>) {
             buf.push_str(&more);
             buf.push('\n');
         }
-        if let Some(st) = STREAM.lock().unwrap().as_ref() {
+        let st = STREAM.lock().unwrap().clone(); // never hold the lock across a write
+        if let Some(st) = st {
             if (&*st).write_all(buf.as_bytes()).is_err() {
                 let _ = st.shutdown(Shutdown::Both);
             } else { bench_send(buf.len(), buf.lines().any(|l| l.starts_with("m "))); }
@@ -1309,7 +1366,7 @@ fn flusher() {
             fast = remote;
             if fast { precise_timers() } else { unsafe { _ = timeEndPeriod(1) } };
         }
-        std::thread::sleep(Duration::from_millis(if remote { 4 } else { 50 }));
+        std::thread::sleep(Duration::from_millis(if remote { POLL_MS.load(SeqCst).clamp(2, 4) } else { 50 }));
         {
             let mut a = ACC.lock().unwrap();
             if remote { flush_motion(&mut a) } else { *a = (0.0, 0.0) }
@@ -1454,10 +1511,10 @@ fn dib_to_png(d: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     let colors = u32_at(32)? as usize;
-    let off = size + if comp == 3 && size == 40 { 12 } else { 0 } + colors * 4;
+    let off = size.checked_add(if comp == 3 && size == 40 { 12 } else { 0 })?.checked_add(colors.checked_mul(4)?)?;
     let (w, rows) = (w as usize, h.unsigned_abs() as usize);
-    let stride = (w * bpp).div_ceil(32) * 4;
-    let px = d.get(off..off + stride * rows)?;
+    let stride = w.checked_mul(bpp)?.div_ceil(32) * 4;
+    let px = d.get(off..off.checked_add(stride.checked_mul(rows)?)?)?;
     let mut rgb = Vec::with_capacity(w * rows * 3);
     for y in 0..rows {
         let row = if h > 0 { rows - 1 - y } else { y }; // positive height = bottom-up
@@ -1600,6 +1657,7 @@ fn set_from_mac(hwnd: HWND, d: Vec<u8>) {
 /// Writes the files to %TEMP%\kvm-files and returns their paths.
 fn unpack_files(d: &[u8]) -> Option<Vec<PathBuf>> {
     let dir = std::env::temp_dir().join("kvm-files");
+    let _ = std::fs::remove_dir_all(&dir); // last paste's files go
     std::fs::create_dir_all(&dir).ok()?;
     let mut pos = 9;
     let next_line = |pos: &mut usize| -> Option<String> {
@@ -1608,12 +1666,12 @@ fn unpack_files(d: &[u8]) -> Option<Vec<PathBuf>> {
         *pos = e + 1;
         Some(t)
     };
-    let n: usize = next_line(&mut pos)?.parse().ok()?;
+    let n: usize = next_line(&mut pos)?.parse().ok().filter(|n| (1..=1000).contains(n))?;
     let mut paths = Vec::new();
     for _ in 0..n {
         let name = next_line(&mut pos)?;
         let len: usize = next_line(&mut pos)?.parse().ok()?;
-        let body = d.get(pos..pos + len)?;
+        let body = d.get(pos..pos.checked_add(len)?)?;
         pos += len;
         let name = std::path::Path::new(&name.replace('\\', "/")).file_name()?.to_owned();
         let p = dir.join(name);
@@ -1657,6 +1715,7 @@ fn clip_thread() {
 /// Starts the engine threads; they idle while KVM is disabled. `notify` runs (on any thread) when the status changes.
 pub fn start(notify: impl Fn() + Send + Sync + 'static) {
     let _ = NOTIFY.set(Box::new(notify));
+    sync_fast(&cfg());
     if enabled() {
         hide_cursor(false); // a previous crash while hidden must not leave the cursor invisible
     }
@@ -1704,7 +1763,7 @@ mod tests {
         let mon = Monitor { device: String::new(), name: String::new(), friendly: String::new(), rect: RECT { left: 0, top: 0, right: 2560, bottom: 1440 }, primary: true };
         let c = KvmCfg { offset: Some(0), ..KvmCfg::default() };
         let l = build(&c, "0,0,1512,982,1", &[mon]);
-        assert_eq!(l.line, "c top 0.0000 1.0000 1");
+        assert_eq!(l.line, "c top 0.0000 1.0000 1 1");
         assert!(l.ok);
     }
 

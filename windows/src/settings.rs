@@ -561,6 +561,25 @@ impl Settings {
         })
         .response
         .on_hover_text("Push that edge (purple) to go straight to the iPad through the Mac.");
+        ui.checkbox(&mut self.kvm.edge_continuity, "Allow edge continuity")
+            .on_hover_text("Move the pointer across the linked edge to switch computers. When off, only the hotkey switches.");
+        ui.indent("ipad_without_edge", |ui| {
+            ui.add_enabled(!self.kvm.edge_continuity, egui::Checkbox::new(&mut self.kvm.ipad_without_edge, "Keep iPad edge jump"))
+                .on_hover_text("Still allow pushing the purple edge to jump straight to the iPad while edge continuity is off.");
+        });
+        ui.checkbox(&mut self.kvm.screen_change, "Allow screen change")
+            .on_hover_text("Bring the Mac virtual screens to the front on edge crossing and minimize them on return. The hotkey always brings them up.");
+        ui.horizontal(|ui| {
+            ui.label("Mouse update rate");
+            let name = |v: u64| match v { 2 => "500 Hz (2 ms)", 4 => "250 Hz (4 ms)", _ => "1000 Hz (1 ms)" };
+            egui::ComboBox::from_id_salt("poll_ms").selected_text(name(self.kvm.poll_ms)).show_ui(ui, |ui| {
+                for v in [1, 2, 4] {
+                    ui.selectable_value(&mut self.kvm.poll_ms, v, name(v));
+                }
+            });
+        })
+        .response
+        .on_hover_text("How often raw mouse movement is sent to the Mac. 1000 Hz is smoothest; try 500 Hz if Mac helper CPU is high.");
         ui.checkbox(&mut self.arrange, "Arrange the Mac's own screens (sent to the Mac)");
 
         let state = &self.kvm_state;
@@ -651,7 +670,7 @@ impl Settings {
             painter.text(v.center(), egui::Align2::CENTER_CENTER, "iPad\n(Universal Control)", font.clone(), text);
         }
         let link = kvm::build(&self.kvm, &state.mac_geo, &self.monitors);
-        if link.ipad.w > 0 && !state.ipad.is_empty() && !self.arrange {
+        if link.ipad.w > 0 && !state.ipad.is_empty() && !self.arrange && link.ipad_edge_ok {
             let v = to_view(link.ipad);
             let (p, q) = match link.ipad_side.as_str() {
                 "top" => (v.left_top(), v.right_top()),
@@ -662,7 +681,7 @@ impl Settings {
             };
             painter.line_segment([p, q], egui::Stroke::new(5.0, egui::Color32::from_rgb(150, 90, 220)));
         }
-        if link.ok && !self.arrange {
+        if link.ok && !self.arrange && link.edge_continuity {
             let v = to_view(pc);
             let along = |o: i32| if kvm::hz(&self.kvm.side) { area.center().x + (o as f32 - cx) * scale } else { area.center().y + (o as f32 - cy) * scale };
             let (a, b) = (along(link.o0), along(link.o1));
