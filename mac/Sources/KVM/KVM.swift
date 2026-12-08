@@ -54,7 +54,10 @@ final class KVM {
     private var lastRx = Date.distantPast
     private var onMac: Bool {
         get { lock.withLock { _onMac } }
-        set { lock.withLock { _onMac = newValue } }
+        set {
+            lock.withLock { _onMac = newValue }
+            Activity.setKvmActive(newValue)
+        }
     }
 
     // Main thread only.
@@ -71,18 +74,18 @@ final class KVM {
     private let clipboard = Clipboard()
 
     // Writes go through one queue so a big clipboard line never blocks the main thread.
-    private let wq = DispatchQueue(label: "kvm.write")
+    private let wq = DispatchQueue(label: "kvm.write", qos: .userInteractive)
     private var fd: Int32 = -1
 
     var onPC: Bool { onMac }
 
-    private var activity: NSObjectProtocol?
-
     func start() {
         if let p = UserDefaults.standard.string(forKey: "kvm.pcMouse") { applyWindowsMouse(p) }
-        // Keeps macOS from napping the app's timers and threads while input is streaming.
-        activity = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .latencyCritical], reason: "KVM input")
-        Thread.detachNewThread { [weak self] in self?.serve() }
+        Thread.detachNewThread { [weak self] in
+            Thread.current.qualityOfService = .userInteractive
+            pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0)
+            self?.serve()
+        }
         Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak self] _ in self?.checkLease() }
         NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
             self?.sendGeometry()
@@ -132,6 +135,8 @@ final class KVM {
             wq.sync { if fd >= 0 { shutdown(fd, SHUT_RDWR); close(fd) }; fd = c }
             DispatchQueue.main.async { self.didConnect() }
             Thread.detachNewThread { [self] in
+                Thread.current.qualityOfService = .userInteractive
+                pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0)
                 read(c)
                 let gone = wq.sync { () -> Bool in if fd == c { close(fd); fd = -1; return true }; return false }
                 if gone { DispatchQueue.main.async { self.didDisconnect() } }

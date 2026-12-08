@@ -10,6 +10,9 @@
 
 #include <dlfcn.h>
 #include <pthread.h>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 #include <svt-av1/EbSvtAv1Enc.h>
 #include <vpx/vp8cx.h>
 #include <vpx/vpx_encoder.h>
@@ -109,6 +112,7 @@ struct SBSoftEncoder {
     vpx_codec_ctx_t vpx;
     vpx_codec_enc_cfg_t vpx_cfg;
     int vpx_open;
+    int svt_started; // svt_av1_enc_init succeeded: must flush with EOS before deinit
 };
 
 static void set_err(char *err, size_t n, const char *msg) {
@@ -150,6 +154,7 @@ static int av1_open(SBSoftEncoder *e, char *err, size_t err_len) {
         set_err(err, err_len, "SVT-AV1: could not start the encoder");
         return -1;
     }
+    e->svt_started = 1;
     return 0;
 }
 
@@ -214,7 +219,23 @@ SBSoftEncoder *sb_soft_create(int codec, int width, int height, int fps, int kbp
 void sb_soft_destroy(SBSoftEncoder *e) {
     if (!e) return;
     if (e->svt) {
-        svt_av1_enc_deinit(e->svt);
+        if (e->svt_started) {
+            // Flush before deinit: tearing down with pictures still in the pipeline frees
+            // dispatch semaphores that are in use, and libdispatch traps (crash 2026-12-08).
+            EbBufferHeaderType eos;
+            memset(&eos, 0, sizeof eos);
+            eos.size = sizeof eos;
+            eos.flags = EB_BUFFERFLAG_EOS;
+            if (svt_av1_enc_send_picture(e->svt, &eos) == EB_ErrorNone) {
+                EbBufferHeaderType *pkt = NULL;
+                while (svt_av1_enc_get_packet(e->svt, &pkt, 1) == EB_ErrorNone && pkt) {
+                    int last = (pkt->flags & EB_BUFFERFLAG_EOS) != 0;
+                    svt_av1_enc_release_out_buffer(&pkt);
+                    if (last) break;
+                }
+            }
+            svt_av1_enc_deinit(e->svt);
+        }
         svt_av1_enc_deinit_handle(e->svt);
     }
     if (e->vpx_open) vpx_codec_destroy(&e->vpx);
@@ -238,7 +259,15 @@ static void split_uv(const uint8_t *uv, int uv_stride, uint8_t *u, uint8_t *v, i
     for (int row = 0; row < ch; row++) {
         const uint8_t *s = uv + (size_t)row * uv_stride;
         uint8_t *du = u + (size_t)row * cw, *dv = v + (size_t)row * cw;
-        for (int x = 0; x < cw; x++) {
+        int x = 0;
+#if defined(__aarch64__)
+        for (; x + 16 <= cw; x += 16) {
+            uint8x16x2_t pair = vld2q_u8(s + 2 * x);
+            vst1q_u8(du + x, pair.val[0]);
+            vst1q_u8(dv + x, pair.val[1]);
+        }
+#endif
+        for (; x < cw; x++) {
             du[x] = s[2 * x];
             dv[x] = s[2 * x + 1];
         }

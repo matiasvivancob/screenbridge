@@ -13,16 +13,66 @@ let HDR = 9
 let CHUNK = 1200
 
 private let logFile = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/ScreenBridge.log")
-private let logQueue = DispatchQueue(label: "log")
+private let logQueue = DispatchQueue(label: "log", qos: .utility)
+private var logHandle: FileHandle?
+
 /// NSLog plus a file (~/Library/Logs/ScreenBridge.log) that survives restarts.
 func log(_ s: String) {
     NSLog("%@", s)
     logQueue.async {
-        let line = "\(Date().formatted(.iso8601)) \(s)\n"
+        let data = Data("\(Date().formatted(.iso8601)) \(s)\n".utf8)
+        if logHandle == nil {
+            if !FileManager.default.fileExists(atPath: logFile.path) {
+                FileManager.default.createFile(atPath: logFile.path, contents: nil)
+            }
+            logHandle = try? FileHandle(forWritingTo: logFile)
+            _ = try? logHandle?.seekToEnd()
+        }
+        if let h = logHandle {
+            do {
+                try h.write(contentsOf: data)
+                return
+            } catch {
+                try? h.close()
+                logHandle = nil
+            }
+        }
         if let h = try? FileHandle(forWritingTo: logFile) {
-            _ = try? h.seekToEnd(); try? h.write(contentsOf: Data(line.utf8)); try? h.close()
-        } else {
-            try? Data(line.utf8).write(to: logFile)
+            _ = try? h.seekToEnd()
+            try? h.write(contentsOf: data)
+            logHandle = h
+        }
+    }
+}
+
+/// Gates ProcessInfo.beginActivity on any visible display or active KVM so idle overhead stays low.
+enum Activity {
+    private static let lock = NSLock()
+    private static var visibleDisplays = Set<Int>()
+    private static var kvmActive = false
+    private static var token: NSObjectProtocol?
+
+    static func setDisplayVisible(index: Int, visible: Bool) {
+        lock.withLock {
+            if visible { visibleDisplays.insert(index) } else { visibleDisplays.remove(index) }
+            updateLocked()
+        }
+    }
+
+    static func setKvmActive(_ active: Bool) {
+        lock.withLock {
+            kvmActive = active
+            updateLocked()
+        }
+    }
+
+    private static func updateLocked() {
+        let active = !visibleDisplays.isEmpty || kvmActive
+        if active && token == nil {
+            token = ProcessInfo.processInfo.beginActivity(options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical], reason: "ScreenBridge active")
+        } else if !active, let t = token {
+            ProcessInfo.processInfo.endActivity(t)
+            token = nil
         }
     }
 }
@@ -58,17 +108,23 @@ final class Link {
     }
 
     func send(_ p: [UInt8], nonblocking: Bool = false) {
+        p.withUnsafeBytes { buf in
+            if let base = buf.baseAddress { send(base, count: buf.count, nonblocking: nonblocking) }
+        }
+    }
+
+    func send(_ ptr: UnsafeRawPointer, count: Int, nonblocking: Bool = false) {
         if nonblocking {
             // Cursor updates must not wait behind a video burst or retry a full socket buffer.
             guard lock.try() else { return }
             defer { lock.unlock() }
-            if !closed { _ = Darwin.send(fd, p, p.count, MSG_DONTWAIT) }
+            if !closed { _ = Darwin.send(fd, ptr, count, MSG_DONTWAIT) }
             return
         }
         for _ in 0..<200 {
             lock.lock()
             if closed { lock.unlock(); return }
-            let r = Darwin.send(fd, p, p.count, 0)
+            let r = Darwin.send(fd, ptr, count, 0)
             let err = errno
             lock.unlock()
             if r >= 0 || err != ENOBUFS { return }
@@ -159,6 +215,7 @@ final class Screen: NSObject, SCStreamOutput, SCStreamDelegate {
     var pts: CMTimeValue = 0
     // Only touched under sendLock:
     var frameID = UInt32.random(in: .min ... .max)
+    var sendBuf = [UInt8](repeating: 0, count: HDR + CHUNK)
     var encodeMs: [Double] = []
     var capMs: [Double] = []   // timing probe: compositor frame time -> our callback (guarded by capLock)
     let capLock = NSLock()
@@ -172,7 +229,8 @@ final class Screen: NSObject, SCStreamOutput, SCStreamDelegate {
         self.w = w
         self.h = h
         self.link = link
-        q = DispatchQueue(label: "screen\(index)")
+        q = DispatchQueue(label: "screen\(index)", qos: .userInteractive)
+        Activity.setDisplayVisible(index: index, visible: true)
         let d = CGVirtualDisplayDescriptor()
         d.queue = DispatchQueue.main
         d.name = label.map { "\($0) (ScreenBridge)" } ?? "ScreenBridge \(index + 1)"
@@ -309,6 +367,7 @@ final class Screen: NSObject, SCStreamOutput, SCStreamDelegate {
             case "V":
                 guard m == "V0" || m == "V1", self.hidden != (m == "V0") else { return }
                 self.hidden = m == "V0"
+                Activity.setDisplayVisible(index: self.index, visible: !self.hidden)
                 self.cfg.minimumFrameInterval = self.frameInterval
                 self.stream?.updateConfiguration(self.cfg) { err in if let err { log("viewer visibility change: \(err)") } }
                 if !self.hidden { self.requestKey() } // the screen may have changed while hidden
@@ -422,6 +481,7 @@ final class Screen: NSObject, SCStreamOutput, SCStreamDelegate {
         stateLock.unlock()
         st?.stopCapture { _ in }
         link.close()
+        Activity.setDisplayVisible(index: index, visible: false)
         // Asynchronous on purpose: the encoder queue may be waiting on the main queue, and this runs on main.
         q.async {
             if let s = self.session { VTCompressionSessionInvalidate(s) }
@@ -581,15 +641,27 @@ final class Screen: NSObject, SCStreamOutput, SCStreamDelegate {
         defer { sendLock.unlock() }
         let count = (out.count + CHUNK - 1) / CHUNK
         guard count > 0, count <= 65535 else { return }
+        let flags = UInt8((key ? 1 : 0) | (codec.rawValue << 1))
+        sendBuf[0] = UInt8((frameID >> 24) & 0xff)
+        sendBuf[1] = UInt8((frameID >> 16) & 0xff)
+        sendBuf[2] = UInt8((frameID >> 8) & 0xff)
+        sendBuf[3] = UInt8(frameID & 0xff)
+        sendBuf[6] = UInt8((count >> 8) & 0xff)
+        sendBuf[7] = UInt8(count & 0xff)
+        sendBuf[8] = flags
         for c in 0..<count {
-            var p = [UInt8]()
-            p.reserveCapacity(HDR + CHUNK)
-            withUnsafeBytes(of: frameID.bigEndian) { p.append(contentsOf: $0) }
-            withUnsafeBytes(of: UInt16(c).bigEndian) { p.append(contentsOf: $0) }
-            withUnsafeBytes(of: UInt16(count).bigEndian) { p.append(contentsOf: $0) }
-            p.append(UInt8((key ? 1 : 0) | (codec.rawValue << 1)))
-            p += out[c * CHUNK..<min(out.count, (c + 1) * CHUNK)]
-            link.send(p)
+            sendBuf[4] = UInt8((c >> 8) & 0xff)
+            sendBuf[5] = UInt8(c & 0xff)
+            let start = c * CHUNK
+            let n = min(CHUNK, out.count - start)
+            out.withUnsafeBytes { src in
+                sendBuf.withUnsafeMutableBytes { dst in
+                    memcpy(dst.baseAddress! + HDR, src.baseAddress! + start, n)
+                }
+            }
+            sendBuf.withUnsafeBytes { buf in
+                if let base = buf.baseAddress { link.send(base, count: HDR + n) }
+            }
         }
         frameID &+= 1
 

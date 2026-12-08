@@ -8,7 +8,7 @@ final class HID {
     static let shared = HID()
     static let plist = "com.matiasvivancob.screenbridge.hid.plist"
     private let path = "/var/run/screenbridge-hid.sock"
-    private let q = DispatchQueue(label: "hid")
+    private let q = DispatchQueue(label: "hid", qos: .userInteractive)
     private var fd: Int32 = -1
     private var retryAt = Date.distantPast
 

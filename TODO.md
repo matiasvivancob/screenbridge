@@ -17,6 +17,18 @@ Ordered roughly by value. Tick or delete items as they finish and mirror the res
 - [x] Owner-tested OK (2026-11-26): edge continuity off (hotkey only), Keep iPad edge jump, screen change off, 500/250 Hz.
 - [x] Committed: Mac `406b9e2` (unified), PC `3adec13` (kvm-pc). Not pushed.
 
+## Linux / Mac as host (STATUS.md, 2026-12-01)
+- [ ] Owner test on the Deck: extra monitor with ⌃⌥⌘K (picture, pointer), typing, clicks, scroll, speed.
+- [ ] Choose which computer is the host (Mac, PC or Deck). Mac → Deck works by hotkey; PC → Deck is coded but untested.
+- [ ] Owner test: extra monitor at the MacBook's resolution; sharp (3024x1900, ~30 fps) or smooth (1936x1216, ~60 fps expected)? Re-measure with the Deck idle.
+- [x] Rebuild the PC app (2026-12-08).
+- [ ] Owner test PC → Deck (Ctrl+Shift+Alt+End).
+- [ ] PC → Deck: put it in the normal PC build, settings fields for `deck`/`deck_hotkey`, the Deck's extra monitor on a PC screen.
+- [ ] `kvm.json` on the Deck allows the Mac and the PC by IP, and the PC finds the Deck by IP, so both have to be edited on every network change (home: Mac .102, Deck .103, PC .97).
+- [ ] Deck: change the extra monitor's scale while the app runs (crash fix check). Drop the bundled SDL in `build.rs` once Bazzite has 3.4.20.
+- [ ] Deck: edges, clipboard, tray, autostart, settings.
+- [ ] Retry DMA-BUF in `share.py` after a KWin/PipeWire update; Mac → Deck frame loss over Wi-Fi.
+
 ## Known issues to fix
 - Display identity + network picker are deployed (STATUS.md). Left: owner arranges the displays once, checks the Network menu, then commit. PC `kvm.json` host must stay `"auto"`.
 - [x] Log a clear error when port 47812 can't be bound (names the owner if possible) instead of retrying silently. (`KVM.serve`)

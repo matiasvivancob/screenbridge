@@ -156,3 +156,9 @@ The Mac accepts connections only from its configured PC address (`kvm.pcAddress`
 | `Li id edge f` | where the iPad is (learned from Universal Control) |
 | `t <base64>` | clipboard |
 | `R` | restart the PC app (Mac menu "Restart ScreenBridge (Mac and PC)") |
+
+**Mac as host** (`mac/Sources/KVM/Host.swift` → `linux/src/kvm.rs`, the same port and lines with the Mac as sender): adds `W v h`, wheel in 1/120 notches. The Linux side ignores edges, clipboard, layout, mouse profile and iPad lines, and accepts only `hosts` in its `kvm.json`.
+
+**PC to Linux** (`windows/src/kvm/net.rs` → `linux/src/kvm.rs`, the same port): the PC closes its Mac connection, connects to `deck`, sends `h` first and enters (`e 0.5`) when it is answered; it sends only `h`, `r`, `l`, `e 0.5` and raw input. `l` ends the session and the PC goes back to the Mac connection.
+
+**Extra monitor** (TCP 47813 on the Linux machine, same `hosts`): the Mac connects, sends `s <width> <height> <points>` (wanted pixels and the width in points, which sets the scale; optional), then a line every second (3 s of silence ends it); it receives H.264 NAL units, each behind a 4-byte big-endian length, one NAL unit per picture (plus SPS/PPS).

@@ -6,6 +6,8 @@
 # they are compiled into the Apple Silicon slice and bundled into the app; otherwise the app builds with H.264/HEVC only.
 set -e
 cd "$(dirname "$0")"
+DEV=${DEV:-0}
+for arg in "$@"; do [ "$arg" = "--dev" ] && DEV=1; done
 VERSION=$(tr -d '[:space:]' < ../VERSION)
 APP=build/ScreenBridge.app
 BREW=/opt/homebrew
@@ -29,7 +31,9 @@ if [ -n "$SVT_LIB" ] && [ -n "$VPX_LIB" ] && [ -f "$BREW/include/svt-av1/EbSvtAv
   SOFT=1
 fi
 
-for ARCH in arm64 x86_64; do
+ARCHS="arm64 x86_64"
+[ "$DEV" = 1 ] && ARCHS=$(uname -m)
+for ARCH in $ARCHS; do
   DEFS=""; LINK=""
   if [ "$ARCH" = arm64 ] && [ "$SOFT" = 1 ]; then
     DEFS="-DSB_HAVE_SOFTENC -I$BREW/include -DSB_SVT_LIB=\"$(basename "$SVT_LIB")\" -DSB_VPX_LIB=\"$(basename "$VPX_LIB")\""
@@ -40,7 +44,11 @@ for ARCH in arm64 x86_64; do
   swiftc -O -target "$ARCH-apple-macos13.0" -import-objc-header Sources/Bridge.h \
     $(find Sources -name '*.swift') "build/obj/softenc-$ARCH.o" $LINK -o "build/obj/ScreenBridge-$ARCH"
 done
-lipo -create build/obj/ScreenBridge-arm64 build/obj/ScreenBridge-x86_64 -output "$APP/Contents/MacOS/ScreenBridge"
+if [ "$DEV" = 1 ]; then
+  cp "build/obj/ScreenBridge-$ARCHS" "$APP/Contents/MacOS/ScreenBridge"
+else
+  lipo -create build/obj/ScreenBridge-arm64 build/obj/ScreenBridge-x86_64 -output "$APP/Contents/MacOS/ScreenBridge"
+fi
 
 # Root input helper (Karabiner virtual HID), registered by the app with SMAppService.
 clang++ -std=c++2b -O2 -mmacosx-version-min=13.0 -arch arm64 -arch x86_64 -I"$KDK/include" -I"$KDK/vendor/vendor/include" \
@@ -61,13 +69,18 @@ fi
 sed "s/__VERSION__/$VERSION/g" Info.plist > "$APP/Contents/Info.plist"
 
 # App icon from the shared 1024px master.
-ICONSET=build/AppIcon.iconset
-mkdir -p "$ICONSET"
-for S in 16 32 128 256 512; do
-  sips -z $S $S ../assets/icon.png --out "$ICONSET/icon_${S}x${S}.png" >/dev/null
-  sips -z $((S * 2)) $((S * 2)) ../assets/icon.png --out "$ICONSET/icon_${S}x${S}@2x.png" >/dev/null
-done
-iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/AppIcon.icns"
+mkdir -p .deps
+ICON_CACHE=.deps/AppIcon.icns
+if [ "$DEV" != 1 ] || [ ! -f "$ICON_CACHE" ] || [ ../assets/icon.png -nt "$ICON_CACHE" ]; then
+  ICONSET=build/AppIcon.iconset
+  mkdir -p "$ICONSET"
+  for S in 16 32 128 256 512; do
+    sips -z $S $S ../assets/icon.png --out "$ICONSET/icon_${S}x${S}.png" >/dev/null
+    sips -z $((S * 2)) $((S * 2)) ../assets/icon.png --out "$ICONSET/icon_${S}x${S}@2x.png" >/dev/null
+  done
+  iconutil -c icns "$ICONSET" -o "$ICON_CACHE"
+fi
+cp "$ICON_CACHE" "$APP/Contents/Resources/AppIcon.icns"
 
 # See docs/INSTALL.md for opening an ad-hoc signed build on other Macs.
 for F in "$APP"/Contents/Frameworks/*.dylib; do [ -f "$F" ] && codesign --force --sign "$SIGN" "$F"; done
@@ -75,10 +88,14 @@ codesign --force --sign "$SIGN" --options runtime --identifier com.matiasvivanco
 codesign --force --sign "$SIGN" "$APP"
 echo "signed with: $SIGN"
 
-mkdir -p build/dmg
-cp -R "$APP" build/dmg/
-ln -s /Applications build/dmg/Applications
-hdiutil create -quiet -volname "ScreenBridge" -srcfolder build/dmg -ov -format UDZO "build/ScreenBridge-$VERSION.dmg"
-# The .app is itself portable; this zip is the same app without the disk-image step.
-ditto -c -k --keepParent "$APP" "build/ScreenBridge-$VERSION-mac.zip"
-echo "built mac/build/ScreenBridge.app, ScreenBridge-$VERSION.dmg and ScreenBridge-$VERSION-mac.zip"
+if [ "$DEV" != 1 ]; then
+  mkdir -p build/dmg
+  cp -R "$APP" build/dmg/
+  ln -s /Applications build/dmg/Applications
+  hdiutil create -quiet -volname "ScreenBridge" -srcfolder build/dmg -ov -format UDZO "build/ScreenBridge-$VERSION.dmg"
+  # The .app is itself portable; this zip is the same app without the disk-image step.
+  ditto -c -k --keepParent "$APP" "build/ScreenBridge-$VERSION-mac.zip"
+  echo "built mac/build/ScreenBridge.app, ScreenBridge-$VERSION.dmg and ScreenBridge-$VERSION-mac.zip"
+else
+  echo "built mac/build/ScreenBridge.app (dev: $ARCHS)"
+fi

@@ -9,6 +9,8 @@
 - Raw mouse input on the PC, Windows mouse profile applied on the Mac, adaptive move pacing for 125 Hz mice.
 - Mouse features in the Mac app: per-device speed, scroll reverse, middle-drag scroll, gestures, Dock swipes.
 - Stable display identity per PC monitor; Mac menu → Network to pin an interface.
+- Linux (KDE/Wayland, Steam Deck): viewer for the Mac's displays, keyboard and mouse driven from the Mac
+  (⌃⌥⌘K) or the PC (Ctrl+Shift+Alt+End), and an extra Deck monitor shown full screen on the Mac at the Mac's resolution.
 - Diagnostics: mouse bench on both ends (docs/MOUSE.md).
 
 ## 0.2.0 (2026-10-11)

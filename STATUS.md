@@ -1,9 +1,9 @@
 # STATUS.md
 
-Last updated: 2026-11-26. Update this whenever state changes.
+Last updated: 2026-12-08. Update this whenever state changes.
 
 ## Git state
-- Mac, branch `unified`: HEAD "Docs: describe the unified KVM and iPad jump". Clean.
+- Mac, branch `unified`: HEAD `ffa50c4` "Docs: record KVM toggles commits". Uncommitted: Mac → Deck (`KVM/Host.swift`, `Display/Viewer.swift`, edits in `Display/Screen.swift`, `KVM/KVM.swift`, `main.swift`, `softenc.c`, `build.sh`, `HIDHelper/main.cpp`) and these docs (2026-12-01). Awaiting owner review.
 - PC (`D:\Github\screenbridge`, branch `kvm-pc`): HEAD `2cdb740` "KVM: configurable iPad jump edge, mouse profile, raw-input fix". Untracked there: `docs/trailer-script.md`, `windows/bench-run.cmd`, `bench-run.vbs`. (`bench-run.*` are needed by the `sbrun` scheduled task.)
 - Committed 2026-11-26, not pushed: Mac `unified` 406b9e2, PC `kvm-pc` 3adec13 (hardening + KVM toggles / 1000 Hz).
 - Nothing pushed anywhere. The two branches are unmerged.
@@ -56,6 +56,20 @@ Mouse/keyboard/iPad dead, screens fine, even after reboot. Cause: old LaunchDaem
 - Mac `Agent.swift` (`Session` write-after-close), `Clipboard.swift` (decode off main, `KVMFILES` length/count checks), `Gestures.swift` (middle-button release honoured in ignored apps).
 - Helper: refuses peers that are not ScreenBridge signed by the helper's own team (`LOCAL_PEERTOKEN` + `SecCodeCheckValidity`; tested: dev-signed accepted, other identifier or ad-hoc refused); releases all keys when the driver connects; fixed uninitialised `uid` and line-size check.
 - PC `kvm.rs`: socket lock no longer held during writes (2 s write timeout); 12 MB line cap; new hooks installed before old ones are removed (the 2 s rehook while remote stays, to keep ahead of Synergy); `leave()` sends `r` and resets wheel state; checked math in `dib_to_png`/`unpack_files`; header fixed. `config.rs`/`kvm.rs` defaults: `low_latency_rc` false, KVM host `"auto"` (existing config files keep their values).
+
+## 2026-12-01: Linux (Steam Deck) and Mac-as-host (uncommitted; Deck checkout `~/Github/screenbridge`, branch `linux`, on top of `3adec13`)
+- `linux/` (Rust, built in distrobox `screenbridge`, host KDE/Wayland): Mac display → Deck viewer (owner: "Looks good"), KVM receiver through `/dev/uinput` (`kvm.rs`; pointer owner-tested, typing/clicks/scroll not confirmed), extra monitor (`share.rs` + `share.py`).
+- Extra monitor: Deck makes a virtual monitor through the ScreenCast portal (KDE asks once, then `share-token`), hardware H.264 to the Mac on TCP 47813. The Mac (`Display/Viewer.swift`) shows it full screen while ⌃⌥⌘K (`KVM/Host.swift`) drives the Deck. Owner confirmed it shows (2026-12-01, at 1920x1080).
+- Extra monitor resolution: the Mac sends its panel size below the camera; `fit()` in `share.py` adds it as a KDE custom mode (the portal hard-codes 1920x1080, and KWin 6.6.4 never saves custom modes, so every session adds it again), sets the scale once and moves neighbours it would reach. Verified with the test viewer (3024x1900, layout unchanged over two sessions); the Mac build that sends it is installed (2026-12-01), not yet confirmed by the owner. `pipewiresrc` 1.4 can't change resolution mid-stream, so `share.py` reopens the stream ("unhandled format", at most 20 times).
+- Extra monitor speed: encoder ceiling ~31 fps at 3024x1900, ~73 fps at 1920x1080 (2026-12-01, noise picture, Deck busy with a flatpak update); 16-31 fps seen with glxgears partly on it.
+- Bugs found: the portal closes the session when the D-Bus connection that opened it goes away (`portal.bus` keeps it); DMA-BUF negotiation between KWin 6.6.4 and PipeWire 1.4.10 fails most of the time, so `share.py` asks for plain memory (BGRx).
+- Crash 16:20 (SIGFPE): Bazzite's SDL 3.4.0 divides by `(int)scale` when a 0.75-scale monitor goes to 1 (`handle_wl_output_done`; the dump had 0.75). Fixed upstream; `build.rs` now ships the container's SDL 3.4.20 next to the app (rpath `$ORIGIN`). 3.4.20 survived 1→0.75→1 twice in a nested KWin; the old crash could not be replayed there (no pointer device), and the running app has not been through a live scale change.
+- KDE remembered the virtual monitor as a mirror; its saved setup was edited to "extend" (2026-12-01, owner OK). Backups: `~/.config/ScreenBridge/kwinoutputconfig.{before,prefix,premode}.json` on the Deck.
+- PC → Deck (NOT owner-tested; owner 2026-12-08: only Mac → Deck was tested): `deck` in the PC's `kvm.json` (the Deck's IP) and Ctrl+Shift+Alt+End (`deck_hotkey`) move the PC's keyboard and mouse to the Deck and back. The PC drops its Mac link while on the Deck and reconnects afterwards; nothing meant for the Mac (clipboard, mouse profile, layout) goes to the Deck. No edges, picture or settings fields. Code in the PC checkout (`windows/src/kvm/{mod,hooks,net}.rs`, uncommitted, on top of the uncommitted 2026-11-27 split of `kvm.rs`); tested from a scratch build (`D:\sb-deck-scratch`, `--kvm`, no tray icon, still running), normal PC build not rebuilt. 19 PC tests pass. An older PC build that saves its settings drops `deck`.
+- 2026-12-08 (evening): the restart loop was the Deck viewer (auto_connect) and the PC viewer stealing the Mac's single session from each other ("Another PC connected"). Deck config.json now has auto_connect false (backup config.json.bak-20261208). Mac fixes, uncommitted: AV1 teardown flushes with EOS before deinit (softenc.c); session end reasons are logged (Agent.swift).
+- 2026-12-08: the PC had been running a build from 2026-10-22; owner rebuilt `target\release` from the current checkout (15:37 local). Building over ssh fails (`cargo.exe`: "punto de montaje no confiable"); build from a PC terminal. IPs now: Mac .96, PC .97, Deck .110 (ssh alias `steamdeck` still says .69). PC `kvm.json` got `"deck": "192.168.1.110"`, Deck `kvm.json` hosts .96/.97 (backups `*.bak-20261208`). Deck app started with `systemd-run --user --unit=screenbridge` so it outlives ssh.
+- Unexplained: the Mac log shows `e 0.5` then `l` at 22:18:41 and 22:18:52 around that test; probably the Mac hotkey (Home), not confirmed.
+- Deck `KillUserProcesses=true`: over ssh the app lives only as long as the ssh session. No autostart yet. Mac→Deck video frame loss: postponed (Wi-Fi).
 
 ## Known weak spots (start the bug hunt here)
 0. Mac wired adapter `en11` is a USB 10/100 LAN dongle (100 Mbit max, not a cable fault). A gigabit adapter would help video and jitter.

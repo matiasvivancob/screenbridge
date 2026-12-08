@@ -9,6 +9,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let kvm = KVM()
     let pointer = Pointer()
     lazy var gestures = Gestures(pointer: pointer)
+    let host = KVMHost()
     var status = "Waiting for a PC"
 
     func applicationDidFinishLaunching(_ note: Notification) {
@@ -30,6 +31,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         kvm.start()
         pointer.start()
         gestures.start()
+        host.target = { [weak self] in self?.agent.activePCIP }
+        host.busy = { [weak self] in self?.kvm.onPC == true }
+        host.reverseWheel = { [weak self] in self?.pointer.reverseScroll == true }
+        host.start()  // after gestures: the newer tap sees events first
     }
 
     func setIcon(active: Bool) {
@@ -84,6 +89,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let k = NSMenuItem(title: kvm.onPC ? "Keyboard & mouse: PC is controlling this Mac" : kvm.connected ? "Keyboard & mouse: PC linked" : "Keyboard & mouse: waiting for the PC", action: nil, keyEquivalent: "")
         k.isEnabled = false
         menu.addItem(k)
+        if let pc = agent.linkInfo?.pc, agent.activePCIP != nil {
+            let h = NSMenuItem(title: "Control \(pc) from This Mac", action: #selector(toggleHost), keyEquivalent: "k")
+            h.keyEquivalentModifierMask = [.control, .option, .command]  // shown here; Host catches the keys
+            h.target = self
+            h.state = host.active ? .on : .off
+            menu.addItem(h)
+        }
         if !kvm.tapAlive() || !gestures.alive || !AXIsProcessTrusted() {
             menu.addItem(withTitle: "Grant Input Monitoring & Accessibility…", action: #selector(openInputPrivacy), keyEquivalent: "").target = self
         }
@@ -180,6 +192,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         try? p.run()
         NSApp.terminate(nil)
     }
+    @objc func toggleHost() { host.toggle() }
     @objc func toggleReverseScroll() { pointer.toggleReverseScroll() }
 
     @objc func toggleDisplay(_ sender: NSMenuItem) {

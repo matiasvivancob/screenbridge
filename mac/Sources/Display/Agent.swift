@@ -50,7 +50,11 @@ final class Agent {
 
     func start() {
         broadcast()
-        Thread.detachNewThread { self.serve() }
+        Thread.detachNewThread {
+            Thread.current.qualityOfService = .userInteractive
+            pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0)
+            self.serve()
+        }
     }
 
     /// Disconnects the linked PC (menu "Disconnect"). The PC will not reconnect by itself.
@@ -151,7 +155,11 @@ final class Agent {
             DispatchQueue.main.asyncAfter(deadline: .now() + 10) {
                 if !s.welcomed && !s.awaitingApproval { s.end(reason: "Dropped a connection that never said hello", tellPC: false) }
             }
-            Thread.detachNewThread { s.read() }
+            Thread.detachNewThread {
+                Thread.current.qualityOfService = .userInteractive
+                pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0)
+                s.read()
+            }
         }
     }
 
@@ -180,6 +188,7 @@ final class Agent {
     }
 
     fileprivate func ended(_ s: Session, reason: String) {
+        log("session ended: \(reason)")
         if session === s {
             session = nil
             ipLock.withLock { _pcIP = nil }

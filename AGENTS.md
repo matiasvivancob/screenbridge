@@ -6,6 +6,7 @@ Read this first, then `STATUS.md`, `TODO.md`, `IMPORTANTFILES.md`. Keep all five
 One native app per machine that extends the Mac's screens onto a Windows PC and shares one mouse/keyboard/clipboard between them, including onto an iPad via Universal Control.
 
 - **Mac:** Swift menu-bar app `ScreenBridge.app` (`mac/`), plus a root helper `screenbridge-hid` (C++, `mac/HIDHelper/`).
+- **Linux (Steam Deck, in progress):** Rust app in `linux/`, see `STATUS.md`.
 - **PC:** Rust app `screenbridge.exe` (`windows/`): tray, settings, viewer, KVM hooks.
 - It replaces Synergy, Hammerspoon, LinearMouse, Mac Mouse Fix and KvmBridge.exe. Some are still installed (see `STATUS.md`).
 - Plan: `~/.claude/plans/golden-leaping-wave.md` (Mac-local, not in the repo). Phases 0-3 and most of 5 are done; 4 and 6 are open.

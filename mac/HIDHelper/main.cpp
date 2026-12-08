@@ -16,6 +16,7 @@
 #include <pqrs/karabiner/driverkit/virtual_hid_device_service.hpp>
 #include <Security/Security.h>
 #include <poll.h>
+#include <pthread/qos.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -191,6 +192,7 @@ int main() {
   chmod(sock_path, 0666);
 
   SecRequirementRef req = peer_requirement();
+  pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
   int cfd = -1;
   std::string line;
   static char buf[16384];
