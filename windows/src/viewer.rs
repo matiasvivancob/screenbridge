@@ -34,6 +34,8 @@ pub struct Settings {
 
 pub struct Spec {
     pub id: usize,
+    /// The ScreenBridge display shown (0-based), kept on the window for the KVM's computer-switch hotkey.
+    pub display: usize,
     pub port: u16,
     /// Only datagrams from this address are accepted (the Mac). None accepts any source.
     pub peer: Option<IpAddr>,
@@ -59,10 +61,13 @@ impl Handle {
 /// window procedure synchronously, so fields that change use Cell/RefCell and are never borrowed across a Win32 call.
 struct State {
     fullscreen: Cell<bool>,
+    minimized: Cell<bool>,
     saved: Cell<(isize, RECT)>,
     s: RefCell<Settings>,
+    display: usize,
     cmd: mpsc::Sender<Vec<u8>>,
     size: Arc<AtomicU64>, // client size w << 32 | h, read by the render thread
+    active: Cell<bool>,
 }
 
 /// Opens a viewer and returns once its window exists. `closed` gets the spec id when the user closes it.
@@ -130,12 +135,16 @@ fn window_thread(spec: Spec, sock: UdpSocket, closed: mpsc::Sender<usize>, creat
         .unwrap();
         let state = Box::into_raw(Box::new(State {
             fullscreen: Cell::new(false),
+            minimized: Cell::new(false),
             saved: Cell::new((0, RECT::default())),
             s: RefCell::new(spec.settings.clone()),
+            display: spec.display,
             cmd: cmd_tx,
             size: size.clone(),
+            active: Cell::new(false),
         }));
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, state as isize);
+        _ = SetPropW(hwnd, w!("ScreenBridgeDisplay"), Some(HANDLE((spec.display + 1) as _)));
         let mut r = RECT::default();
         _ = GetClientRect(hwnd, &mut r);
         size.store((r.right as u64) << 32 | r.bottom as u64, Ordering::Relaxed);
@@ -158,17 +167,109 @@ fn window_thread(spec: Spec, sock: UdpSocket, closed: mpsc::Sender<usize>, creat
         }
         stop.store(true, Ordering::Relaxed);
         let _ = render.join(); // releases the swapchain before the window state goes away
-        drop(Box::from_raw(state));
+        let st = Box::from_raw(state);
+        crate::priority::set_viewer_active(&st.active, false);
+        drop(st);
     }
     let _ = closed.send(spec.id);
 }
 
-struct Frame {
+struct FrameBuffer {
+    active: bool,
     id: u32,
     flags: u8,
-    chunks: Vec<Vec<u8>>, // empty = not received yet (payloads are never empty)
+    count: usize,
     got: usize,
+    chunk_size: usize,
+    last_len: usize,
     started: Instant,
+    data: Vec<u8>,
+    seen: Vec<bool>,
+    last_tmp: Vec<u8>,
+}
+
+impl FrameBuffer {
+    fn new() -> Self {
+        Self {
+            active: false,
+            id: 0,
+            flags: 0,
+            count: 0,
+            got: 0,
+            chunk_size: 0,
+            last_len: 0,
+            started: Instant::now(),
+            data: Vec::new(),
+            seen: Vec::new(),
+            last_tmp: Vec::new(),
+        }
+    }
+
+    fn reset(&mut self, id: u32, flags: u8, count: usize) {
+        self.active = true;
+        self.id = id;
+        self.flags = flags;
+        self.count = count;
+        self.got = 0;
+        self.chunk_size = 0;
+        self.last_len = 0;
+        self.started = Instant::now();
+        self.seen.clear();
+        self.seen.resize(count, false);
+        self.last_tmp.clear();
+    }
+
+    fn push(&mut self, idx: usize, payload: &[u8]) -> bool {
+        if idx >= self.count || self.seen[idx] {
+            return false;
+        }
+        self.seen[idx] = true;
+        self.got += 1;
+        if idx + 1 < self.count {
+            if self.chunk_size == 0 {
+                self.chunk_size = payload.len();
+                let need = self.count * self.chunk_size;
+                if self.data.len() < need {
+                    self.data.resize(need, 0);
+                }
+            }
+            let off = idx * self.chunk_size;
+            let end = off + payload.len();
+            if end > self.data.len() {
+                self.data.resize(end, 0);
+            }
+            self.data[off..end].copy_from_slice(payload);
+        } else {
+            self.last_len = payload.len();
+            if self.chunk_size != 0 || self.count == 1 {
+                let off = idx * self.chunk_size;
+                let end = off + payload.len();
+                if end > self.data.len() {
+                    self.data.resize(end, 0);
+                }
+                self.data[off..end].copy_from_slice(payload);
+            } else {
+                self.last_tmp.clear();
+                self.last_tmp.extend_from_slice(payload);
+            }
+        }
+        true
+    }
+
+    fn finish(&mut self) -> &[u8] {
+        if !self.last_tmp.is_empty() && self.count > 1 && self.chunk_size != 0 {
+            let off = (self.count - 1) * self.chunk_size;
+            let end = off + self.last_tmp.len();
+            if end > self.data.len() {
+                self.data.resize(end, 0);
+            }
+            self.data[off..end].copy_from_slice(&self.last_tmp);
+            self.last_tmp.clear();
+        }
+        self.active = false;
+        let total = if self.count == 1 { self.last_len } else { (self.count - 1) * self.chunk_size + self.last_len };
+        &self.data[..total]
+    }
 }
 
 fn newer(a: u32, b: u32) -> bool {
@@ -232,6 +333,9 @@ const STALL: Duration = Duration::from_millis(80);
 fn receive(sock: UdpSocket, hwnd: isize, title: String, size: Arc<AtomicU64>, cmds: mpsc::Receiver<Vec<u8>>, stop: Arc<AtomicBool>, peer_ip: Option<IpAddr>, cursors: Arc<CursorStore>, mut cursor_overlay: bool) {
     let hwnd = HWND(hwnd as _);
     unsafe { _ = CoInitializeEx(None, COINIT_MULTITHREADED) };
+    let mut task_idx = 0u32;
+    let mmcss = unsafe { windows::Win32::System::Threading::AvSetMmThreadCharacteristicsW(w!("DisplayPostProcessing"), &mut task_idx) }.ok();
+    crate::priority::set_thread_above_normal(true);
     let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
     let size = || {
         let s = size.load(Ordering::Relaxed);
@@ -268,7 +372,7 @@ fn receive(sock: UdpSocket, hwnd: isize, title: String, size: Arc<AtomicU64>, cm
         setsockopt(SOCKET(sock.as_raw_socket() as usize), SOL_SOCKET, SO_RCVBUF, Some(&n));
     }
     let mut buf = [0u8; 65536];
-    let mut cur: Option<Frame> = None;
+    let mut cur = FrameBuffer::new();
     let mut last_done: Option<u32> = None;
     let mut need_key = true;
     let mut peer: Option<SocketAddr> = None;
@@ -281,6 +385,7 @@ fn receive(sock: UdpSocket, hwnd: isize, title: String, size: Arc<AtomicU64>, cm
     let mut mac = String::new();
     set_title(&status);
 
+    let mut last_timeout = Duration::from_millis(10);
     let mut rebuild_gpu = false;
     while !stop.load(Ordering::Relaxed) {
         for c in cmds.try_iter() {
@@ -341,37 +446,36 @@ fn receive(sock: UdpSocket, hwnd: isize, title: String, size: Arc<AtomicU64>, cm
                             if l.wrapping_sub(id) > 64 {
                                 // far in the past: the sender restarted, resync on its next keyframe
                                 last_done = None;
-                                cur = None;
+                                cur.active = false;
                                 need_key = true;
                             } else {
                                 break 'packet; // late packet of a frame we already finished or dropped
                             }
                         }
                     }
-                    if cur.as_ref().is_some_and(|f| newer(f.id, id)) {
+                    if cur.active && newer(cur.id, id) {
                         break 'packet;
                     }
-                    if cur.as_ref().is_none_or(|f| f.id != id) {
-                        if cur.is_some() {
+                    if !cur.active || cur.id != id {
+                        if cur.active {
                             need_key = true; // previous frame never completed
                             lost += 1;
                         }
-                        cur = Some(Frame { id, flags: buf[8], chunks: vec![Vec::new(); count], got: 0, started: Instant::now() });
+                        cur.reset(id, buf[8], count);
                     }
-                    let f = cur.as_mut().unwrap();
-                    if f.chunks.len() != count || !f.chunks[idx].is_empty() {
+                    if cur.count != count || !cur.push(idx, &buf[HDR..n]) {
                         break 'packet;
                     }
-                    f.chunks[idx] = buf[HDR..n].to_vec();
-                    f.got += 1;
-                    if f.got == count {
-                        let f = cur.take().unwrap();
-                        if last_done.is_some_and(|l| f.id != l.wrapping_add(1)) {
+                    if cur.got == cur.count {
+                        let fid = cur.id;
+                        let fflags = cur.flags;
+                        let au = cur.finish();
+                        if last_done.is_some_and(|l| fid != l.wrapping_add(1)) {
                             need_key = true; // whole frames went missing
                             lost += 1;
                         }
-                        last_done = Some(f.id);
-                        let (key, codec) = (f.flags & 1 != 0, (f.flags >> 1) & 7);
+                        last_done = Some(fid);
+                        let (key, codec) = (fflags & 1 != 0, (fflags >> 1) & 7);
                         if key {
                             need_key = false;
                             if dec.as_ref().is_none_or(|d| d.codec != codec) {
@@ -386,7 +490,7 @@ fn receive(sock: UdpSocket, hwnd: isize, title: String, size: Arc<AtomicU64>, cm
                         }
                         if let (false, Some(d)) = (need_key, dec.as_mut()) {
                             let t = Instant::now();
-                            match d.decode(&f.chunks.concat()) {
+                            match d.decode(au) {
                                 Ok(Some(pic)) => {
                                     dec_time += t.elapsed();
                                     drawn = size();
@@ -418,8 +522,8 @@ fn receive(sock: UdpSocket, hwnd: isize, title: String, size: Arc<AtomicU64>, cm
             }
         }
         // Checked on every pass, not only when idle: a stream of unrelated packets must not keep a stale frame alive.
-        if cur.as_ref().is_some_and(|f| f.started.elapsed() > FRAME_DEADLINE) {
-            cur = None;
+        if cur.active && cur.started.elapsed() > FRAME_DEADLINE {
+            cur.active = false;
             need_key = true;
             lost += 1;
         }
@@ -429,7 +533,7 @@ fn receive(sock: UdpSocket, hwnd: isize, title: String, size: Arc<AtomicU64>, cm
             let _ = sock.set_nonblocking(true);
             while sock.recv_from(&mut buf).is_ok() {}
             let _ = sock.set_nonblocking(false);
-            cur = None;
+            cur.active = false;
             need_key = true;
             lost += 1;
         }
@@ -471,7 +575,10 @@ fn receive(sock: UdpSocket, hwnd: isize, title: String, size: Arc<AtomicU64>, cm
         } else {
             Duration::from_millis(10)
         };
-        let _ = sock.set_read_timeout(Some(timeout));
+        if timeout != last_timeout {
+            let _ = sock.set_read_timeout(Some(timeout));
+            last_timeout = timeout;
+        }
         if let Some(p) = peer {
             if settings_sent.is_none_or(|t| t.elapsed() > Duration::from_secs(2)) {
                 for s in settings.values() {
@@ -502,6 +609,13 @@ fn receive(sock: UdpSocket, hwnd: isize, title: String, size: Arc<AtomicU64>, cm
             if std::env::var_os("SB_VERBOSE").is_some() {
                 println!("{title}: {status}");
             }
+            // Benchmark: with a bench.txt in the settings folder, keep every statistics line.
+            if frames > 0 && crate::config::dir().join("bench.txt").exists() {
+                use std::io::Write;
+                if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(crate::config::dir().join("bench.csv")) {
+                    let _ = writeln!(f, "{title}|{status}");
+                }
+            }
             set_title(&status);
             (frames, bytes, dec_time, present_time, lost, stat_t) = (0, 0, Duration::ZERO, Duration::ZERO, 0, Instant::now());
         }
@@ -511,12 +625,14 @@ fn receive(sock: UdpSocket, hwnd: isize, title: String, size: Arc<AtomicU64>, cm
 unsafe fn set_fullscreen(hwnd: HWND, st: &State, on: bool) {
     unsafe {
         // The flag is set first: the Win32 calls below re-enter wndproc and may read it.
-        st.fullscreen.set(on);
+        let was = st.fullscreen.replace(on);
         if on {
             let mut rect = RECT::default();
             _ = GetWindowRect(hwnd, &mut rect);
             let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
-            st.saved.set((style, rect));
+            if !was {
+                st.saved.set((style, rect));
+            }
             let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
             _ = GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut mi);
             let m = mi.rcMonitor;
@@ -531,7 +647,7 @@ unsafe fn set_fullscreen(hwnd: HWND, st: &State, on: bool) {
 }
 
 /// Native popup menu at the cursor (or the window corner if the cursor is elsewhere).
-unsafe fn show_menu(hwnd: HWND, st: &State) {
+fn show_menu(hwnd: HWND, st: &State) {
     let s = st.s.borrow().clone();
     let id = unsafe {
         let item = |m: HMENU, on: bool, id: usize, text: &str| {
@@ -596,27 +712,33 @@ unsafe fn show_menu(hwnd: HWND, st: &State) {
         }
         101..=199 => {
             st.s.borrow_mut().mbps = id - 100;
+            remember(|c| if let Some(d) = c.displays.get_mut(st.display) { d.mbps = Some(id - 100) });
             Some(format!("B{}", id - 100))
         }
         201..=204 => {
             let codec = crate::config::Codec::from_id((id - 201) as u8);
             st.s.borrow_mut().codec = codec;
+            remember(|c| if let Some(d) = c.displays.get_mut(st.display) { d.codec = Some(codec) });
             Some(codec.wire().into())
         }
         301 | 302 => {
             st.s.borrow_mut().fps120 = id == 302;
+            remember(|c| if let Some(d) = c.displays.get_mut(st.display) { d.fps = Some(if id == 302 { 120 } else { 60 }) });
             Some(if id == 302 { "F120" } else { "F60" }.into())
         }
         401 | 402 => {
             st.s.borrow_mut().speed = id == 402;
+            remember(|c| c.speed = id == 402);
             Some(if id == 402 { "S1" } else { "S0" }.into())
         }
         501 | 502 => {
             st.s.borrow_mut().low_latency_rc = id == 501;
+            remember(|c| c.low_latency_rc = id == 501);
             Some(if id == 501 { "L1" } else { "L0" }.into())
         }
         601 | 602 => {
             st.s.borrow_mut().cursor_overlay = id == 601;
+            remember(|c| c.cursor_overlay = id == 601);
             Some(if id == 601 { "P1" } else { "P0" }.into())
         }
         _ => None,
@@ -624,6 +746,13 @@ unsafe fn show_menu(hwnd: HWND, st: &State) {
     if let Some(m) = msg {
         let _ = st.cmd.send(m.into_bytes());
     }
+}
+
+/// Menu choices become the defaults for the next connection (bitrate, codec and frame rate: for this display only).
+fn remember(f: impl FnOnce(&mut crate::config::Config)) {
+    let mut c = crate::config::Config::load();
+    f(&mut c);
+    let _ = c.save();
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -634,12 +763,40 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         let st = &*st;
         match msg {
+            // Minimized reports 0x0; keep the last real size so the swapchain isn't rebuilt at zero (black on restore).
+            // The Mac stops encoding this display while minimized (V0) and sends a fresh keyframe on restore (V1, K).
+            WM_SIZE if wp.0 == 1 => {
+                crate::priority::set_viewer_active(&st.active, false);
+                if !st.minimized.replace(true) {
+                    let _ = st.cmd.send(b"V0".to_vec());
+                }
+                LRESULT(0)
+            } // SIZE_MINIMIZED
             WM_SIZE => {
+                crate::priority::set_viewer_active(&st.active, true);
+                if st.minimized.replace(false) {
+                    let _ = st.cmd.send(b"V1".to_vec());
+                    let _ = st.cmd.send(b"K".to_vec());
+                }
                 let (w, h) = (lp.0 as u64 & 0xffff, (lp.0 as u64 >> 16) & 0xffff);
                 st.size.store(w << 32 | h, Ordering::Relaxed);
                 LRESULT(0)
             }
             WM_ERASEBKGND => LRESULT(1),
+            // From the KVM's computer-switch hotkey.
+            m if m == WM_APP + 10 => {
+                if wp.0 != 0 {
+                    _ = ShowWindow(hwnd, SW_RESTORE);
+                    set_fullscreen(hwnd, st, true); // always: the flag can say fullscreen while the window isn't
+                    // Above whatever app is in front, once: topmost then back to normal leaves it on top of the normal band.
+                    let f = SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOACTIVATE;
+                    _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, f);
+                    _ = SetWindowPos(hwnd, Some(HWND_NOTOPMOST), 0, 0, 0, 0, f);
+                } else {
+                    _ = ShowWindow(hwnd, SW_MINIMIZE);
+                }
+                LRESULT(0)
+            }
             WM_KEYDOWN if wp.0 == VK_F11.0 as usize => {
                 let on = !st.fullscreen.get();
                 set_fullscreen(hwnd, st, on);
@@ -661,6 +818,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             _ => DefWindowProcW(hwnd, msg, wp, lp),
         }
     }
+
 }
 
 #[cfg(test)]

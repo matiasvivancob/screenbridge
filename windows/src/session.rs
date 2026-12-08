@@ -269,13 +269,17 @@ fn link_once(macs: &Macs, cmds: &Receiver<Command>, state: &Shared, notify: &imp
             .iter()
             .enumerate()
             .filter(|(_, d)| d.enabled)
-            .map(|(id, d)| json!({"id": id, "name": format!("Display {} (PC monitor {})", id + 1, monitor_number(&monitors, &d.monitor)), "width": d.width & !1, "height": d.height & !1}))
+            .map(|(id, d)| {
+                let (label, key) = identity(&monitors, id, &d.monitor);
+                json!({"id": id, "name": label, "label": label, "key": key, "width": d.width & !1, "height": d.height & !1})
+            })
             .collect();
         json!({"type": "layout", "displays": displays})
     };
-    let settings_json = |cfg: &Config| {
-        json!({"codec": cfg.codec.json(),
-               "mbps": cfg.mbps, "fps": cfg.fps, "speed": cfg.speed, "low_latency_rc": cfg.low_latency_rc})
+    let settings_json = |cfg: &Config, id: usize| {
+        let (codec, mbps, fps) = cfg.stream(id);
+        json!({"codec": codec.json(),
+               "mbps": mbps, "fps": fps, "speed": cfg.speed, "low_latency_rc": cfg.low_latency_rc})
     };
 
     // Opens the viewer, then asks the Mac for the display (so the viewer's port is listening before video arrives).
@@ -287,21 +291,27 @@ fn link_once(macs: &Macs, cmds: &Receiver<Command>, state: &Shared, notify: &imp
         }
         let monitors = config::monitors();
         let Some(primary) = monitors.iter().find(|m| m.primary).or(monitors.first()) else { return };
-        let monitor = monitors.iter().find(|m| m.device == d.monitor).unwrap_or(primary);
+        let monitor = match monitors.iter().find(|m| m.device == d.monitor) {
+            Some(m) => m,
+            None if d.monitor.is_empty() => primary,
+            None => return, // its monitor is unplugged: the Mac gets no ghost display
+        };
+        let (label, key) = identity(&monitors, id, &d.monitor);
         let port = config::FIRST_VIDEO_PORT + id as u16;
         let token = *next_token;
         *next_token += 1;
         let make_spec = || viewer::Spec {
             id: token,
+            display: id,
             port,
             peer: peer_ip,
             monitor: monitor.rect,
             fullscreen: d.fullscreen,
             title: format!("ScreenBridge · Display {}", id + 1),
             settings: viewer::Settings {
-                mbps: cfg.mbps,
-                codec: cfg.codec,
-                fps120: cfg.fps == 120,
+                mbps: cfg.stream(id).1,
+                codec: cfg.stream(id).0,
+                fps120: cfg.stream(id).2 == 120,
                 speed: cfg.speed,
                 low_latency_rc: cfg.low_latency_rc,
                 cursor_overlay: cfg.cursor_overlay,
@@ -324,8 +334,8 @@ fn link_once(macs: &Macs, cmds: &Receiver<Command>, state: &Shared, notify: &imp
             Some(h) => {
                 viewers.insert(id, (token, h));
                 pending.insert(id, Instant::now());
-                let settings = settings_json(cfg);
-                send(json!({"type": "add", "display": {"id": id, "width": d.width & !1, "height": d.height & !1, "port": port}, "settings": settings}));
+                let settings = settings_json(cfg, id);
+                send(json!({"type": "add", "display": {"id": id, "width": d.width & !1, "height": d.height & !1, "port": port, "label": label, "key": key}, "settings": settings}));
             }
             None => balloon(state, notify, "ScreenBridge", &format!("Couldn't open display {} (UDP port {port} is in use).", id + 1)),
         }
@@ -350,9 +360,11 @@ fn link_once(macs: &Macs, cmds: &Receiver<Command>, state: &Shared, notify: &imp
         .filter(|(id, d)| d.enabled && (d.auto_on || remembered.contains(id)))
         .map(|(id, _)| id)
         .collect();
-    for id in startup {
+    for &id in &startup {
         turn_on(id, &cfg, &mut viewers, &mut pending_add, &mut next_token, &mut send);
     }
+    // Displays that couldn't open because their monitor is unplugged: they turn on when it's plugged back in.
+    let mut unplugged: HashSet<usize> = startup.into_iter().filter(|id| !viewers.contains_key(id)).collect();
     *remembered = viewers.keys().copied().collect();
     publish(&cfg, &viewers);
 
@@ -430,6 +442,21 @@ fn link_once(macs: &Macs, cmds: &Receiver<Command>, state: &Shared, notify: &imp
                 }
                 dirty = true;
             }
+
+            // A display whose PC monitor was unplugged turns off (and back on when the monitor returns).
+            let present: HashSet<String> = config::monitors().into_iter().map(|m| m.device).collect();
+            for (id, d) in cfg.displays.iter().enumerate().filter(|(_, d)| d.enabled && !d.monitor.is_empty()) {
+                if present.contains(&d.monitor) {
+                    if unplugged.remove(&id) {
+                        turn_on(id, &cfg, &mut viewers, &mut pending_add, &mut next_token, &mut send);
+                        dirty = true;
+                    }
+                } else if viewers.contains_key(&id) {
+                    turn_off(id, &mut viewers, &mut pending_add, &mut send);
+                    unplugged.insert(id);
+                    dirty = true;
+                }
+            }
         }
 
         if last_ping.elapsed() > Duration::from_secs(2) {
@@ -492,7 +519,7 @@ fn link_once(macs: &Macs, cmds: &Receiver<Command>, state: &Shared, notify: &imp
         }
 
         if dirty {
-            *remembered = viewers.keys().copied().collect();
+            *remembered = viewers.keys().chain(&unplugged).copied().collect();
             publish(&cfg, &viewers);
         }
     };
@@ -504,6 +531,18 @@ fn link_once(macs: &Macs, cmds: &Receiver<Command>, state: &Shared, notify: &imp
         remembered.clear();
     }
     outcome
+}
+
+/// What the Mac shows for a display and remembers it by: the monitor's model name and its stable device path,
+/// so the same physical monitor keeps its place in the Mac's arrangement whatever slot it sits in.
+/// Identical models get " 2", " 3"... in device-path order.
+fn identity(monitors: &[config::Monitor], id: usize, device: &str) -> (String, String) {
+    let Some(m) = monitors.iter().find(|m| m.device == device) else { return (format!("Display {}", id + 1), format!("slot{id}")) };
+    let base = if m.friendly.is_empty() { format!("Display {}", id + 1) } else { m.friendly.clone() };
+    let mut same: Vec<&str> = monitors.iter().filter(|o| o.friendly == m.friendly).map(|o| o.device.as_str()).collect();
+    same.sort();
+    let rank = same.iter().position(|d| *d == device).unwrap_or(0);
+    (if same.len() > 1 { format!("{base} {}", rank + 1) } else { base }, device.to_string())
 }
 
 fn monitor_number(monitors: &[config::Monitor], device: &str) -> usize {
