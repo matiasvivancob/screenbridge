@@ -32,6 +32,9 @@ pub struct Decoder {
     pub codec: u8,
     size: (u32, u32),
     t: i64,
+    sample: Option<IMFSample>,
+    buf: Option<IMFMediaBuffer>,
+    buf_cap: usize,
 }
 
 impl Decoder {
@@ -80,7 +83,7 @@ impl Decoder {
             t.SetUINT64(&MF_MT_FRAME_SIZE, (1920u64 << 32) | 1080)?;
             t.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
             mft.SetInputType(0, &t, 0)?;
-            let mut d = Decoder { mft, _mgr: mgr, codec, size: (0, 0), t: 0 };
+            let mut d = Decoder { mft, _mgr: mgr, codec, size: (0, 0), t: 0, sample: None, buf: None, buf_cap: 0 };
             let _ = d.set_output(); // some decoders only offer output types after the first SPS
             d.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
             d.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
@@ -110,18 +113,26 @@ impl Decoder {
     /// One complete access unit in (Annex-B), newest decoded picture out.
     pub fn decode(&mut self, au: &[u8]) -> Result<Option<Picture>> {
         unsafe {
-            let buf = MFCreateMemoryBuffer(au.len() as u32)?;
+            if self.buf_cap < au.len() || self.buf.is_none() || self.sample.is_none() {
+                let cap = au.len().next_power_of_two().max(4096);
+                let b = MFCreateMemoryBuffer(cap as u32)?;
+                let s = MFCreateSample()?;
+                s.AddBuffer(&b)?;
+                self.buf = Some(b);
+                self.sample = Some(s);
+                self.buf_cap = cap;
+            }
+            let buf = self.buf.as_ref().unwrap();
             let mut p = std::ptr::null_mut();
             buf.Lock(&mut p, None, None)?;
             std::ptr::copy_nonoverlapping(au.as_ptr(), p, au.len());
             buf.Unlock()?;
             buf.SetCurrentLength(au.len() as u32)?;
-            let s = MFCreateSample()?;
-            s.AddBuffer(&buf)?;
+            let s = self.sample.as_ref().unwrap();
             s.SetSampleTime(self.t)?;
             s.SetSampleDuration(166_667)?;
             self.t += 166_667;
-            self.mft.ProcessInput(0, &s, 0)?;
+            self.mft.ProcessInput(0, s, 0)?;
 
             let mut latest = None;
             loop {
@@ -160,6 +171,7 @@ pub struct Gpu {
     vp: Option<(ID3D11VideoProcessorEnumerator, ID3D11VideoProcessor, [u32; 4])>,
     cursor_code: (ID3DBlob, ID3DBlob),
     cursor_draw: Option<CursorDraw>,
+    gpu_prio: i32,
 }
 
 pub struct Cursor<'a> {
@@ -374,12 +386,19 @@ impl Gpu {
             let swap = factory.CreateSwapChainForHwnd(&device, hwnd, &desc, None, None)?;
             factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER)?;
             let cursor_code = (cursor_shader(s!("vs"), s!("vs_4_0"))?, cursor_shader(s!("ps"), s!("ps_4_0"))?);
-            Ok(Gpu { device, vdev, vctx, swap, tearing, size: (desc.Width, desc.Height), vp: None, cursor_code, cursor_draw: None })
+            Ok(Gpu { device, vdev, vctx, swap, tearing, size: (desc.Width, desc.Height), vp: None, cursor_code, cursor_draw: None, gpu_prio: 0 })
         }
     }
 
     pub fn present(&mut self, pic: &Picture, size: (u32, u32), cursor: Option<Cursor<'_>>) -> Result<()> {
         unsafe {
+            let want_prio = crate::priority::gpu_priority();
+            if want_prio != self.gpu_prio {
+                if let Ok(dxgi) = self.device.cast::<IDXGIDevice>() {
+                    _ = dxgi.SetGPUThreadPriority(want_prio);
+                }
+                self.gpu_prio = want_prio;
+            }
             let size = (size.0.max(1), size.1.max(1));
             if size != self.size {
                 let flags = if self.tearing { DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING } else { DXGI_SWAP_CHAIN_FLAG(0) };

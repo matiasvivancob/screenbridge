@@ -67,6 +67,7 @@ struct State {
     display: usize,
     cmd: mpsc::Sender<Vec<u8>>,
     size: Arc<AtomicU64>, // client size w << 32 | h, read by the render thread
+    active: Cell<bool>,
 }
 
 /// Opens a viewer and returns once its window exists. `closed` gets the spec id when the user closes it.
@@ -140,6 +141,7 @@ fn window_thread(spec: Spec, sock: UdpSocket, closed: mpsc::Sender<usize>, creat
             display: spec.display,
             cmd: cmd_tx,
             size: size.clone(),
+            active: Cell::new(false),
         }));
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, state as isize);
         _ = SetPropW(hwnd, w!("ScreenBridgeDisplay"), Some(HANDLE((spec.display + 1) as _)));
@@ -165,17 +167,109 @@ fn window_thread(spec: Spec, sock: UdpSocket, closed: mpsc::Sender<usize>, creat
         }
         stop.store(true, Ordering::Relaxed);
         let _ = render.join(); // releases the swapchain before the window state goes away
-        drop(Box::from_raw(state));
+        let st = Box::from_raw(state);
+        crate::priority::set_viewer_active(&st.active, false);
+        drop(st);
     }
     let _ = closed.send(spec.id);
 }
 
-struct Frame {
+struct FrameBuffer {
+    active: bool,
     id: u32,
     flags: u8,
-    chunks: Vec<Vec<u8>>, // empty = not received yet (payloads are never empty)
+    count: usize,
     got: usize,
+    chunk_size: usize,
+    last_len: usize,
     started: Instant,
+    data: Vec<u8>,
+    seen: Vec<bool>,
+    last_tmp: Vec<u8>,
+}
+
+impl FrameBuffer {
+    fn new() -> Self {
+        Self {
+            active: false,
+            id: 0,
+            flags: 0,
+            count: 0,
+            got: 0,
+            chunk_size: 0,
+            last_len: 0,
+            started: Instant::now(),
+            data: Vec::new(),
+            seen: Vec::new(),
+            last_tmp: Vec::new(),
+        }
+    }
+
+    fn reset(&mut self, id: u32, flags: u8, count: usize) {
+        self.active = true;
+        self.id = id;
+        self.flags = flags;
+        self.count = count;
+        self.got = 0;
+        self.chunk_size = 0;
+        self.last_len = 0;
+        self.started = Instant::now();
+        self.seen.clear();
+        self.seen.resize(count, false);
+        self.last_tmp.clear();
+    }
+
+    fn push(&mut self, idx: usize, payload: &[u8]) -> bool {
+        if idx >= self.count || self.seen[idx] {
+            return false;
+        }
+        self.seen[idx] = true;
+        self.got += 1;
+        if idx + 1 < self.count {
+            if self.chunk_size == 0 {
+                self.chunk_size = payload.len();
+                let need = self.count * self.chunk_size;
+                if self.data.len() < need {
+                    self.data.resize(need, 0);
+                }
+            }
+            let off = idx * self.chunk_size;
+            let end = off + payload.len();
+            if end > self.data.len() {
+                self.data.resize(end, 0);
+            }
+            self.data[off..end].copy_from_slice(payload);
+        } else {
+            self.last_len = payload.len();
+            if self.chunk_size != 0 || self.count == 1 {
+                let off = idx * self.chunk_size;
+                let end = off + payload.len();
+                if end > self.data.len() {
+                    self.data.resize(end, 0);
+                }
+                self.data[off..end].copy_from_slice(payload);
+            } else {
+                self.last_tmp.clear();
+                self.last_tmp.extend_from_slice(payload);
+            }
+        }
+        true
+    }
+
+    fn finish(&mut self) -> &[u8] {
+        if !self.last_tmp.is_empty() && self.count > 1 && self.chunk_size != 0 {
+            let off = (self.count - 1) * self.chunk_size;
+            let end = off + self.last_tmp.len();
+            if end > self.data.len() {
+                self.data.resize(end, 0);
+            }
+            self.data[off..end].copy_from_slice(&self.last_tmp);
+            self.last_tmp.clear();
+        }
+        self.active = false;
+        let total = if self.count == 1 { self.last_len } else { (self.count - 1) * self.chunk_size + self.last_len };
+        &self.data[..total]
+    }
 }
 
 fn newer(a: u32, b: u32) -> bool {
@@ -239,6 +333,9 @@ const STALL: Duration = Duration::from_millis(80);
 fn receive(sock: UdpSocket, hwnd: isize, title: String, size: Arc<AtomicU64>, cmds: mpsc::Receiver<Vec<u8>>, stop: Arc<AtomicBool>, peer_ip: Option<IpAddr>, cursors: Arc<CursorStore>, mut cursor_overlay: bool) {
     let hwnd = HWND(hwnd as _);
     unsafe { _ = CoInitializeEx(None, COINIT_MULTITHREADED) };
+    let mut task_idx = 0u32;
+    let mmcss = unsafe { windows::Win32::System::Threading::AvSetMmThreadCharacteristicsW(w!("DisplayPostProcessing"), &mut task_idx) }.ok();
+    crate::priority::set_thread_above_normal(true);
     let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
     let size = || {
         let s = size.load(Ordering::Relaxed);
@@ -275,7 +372,7 @@ fn receive(sock: UdpSocket, hwnd: isize, title: String, size: Arc<AtomicU64>, cm
         setsockopt(SOCKET(sock.as_raw_socket() as usize), SOL_SOCKET, SO_RCVBUF, Some(&n));
     }
     let mut buf = [0u8; 65536];
-    let mut cur: Option<Frame> = None;
+    let mut cur = FrameBuffer::new();
     let mut last_done: Option<u32> = None;
     let mut need_key = true;
     let mut peer: Option<SocketAddr> = None;
@@ -288,6 +385,7 @@ fn receive(sock: UdpSocket, hwnd: isize, title: String, size: Arc<AtomicU64>, cm
     let mut mac = String::new();
     set_title(&status);
 
+    let mut last_timeout = Duration::from_millis(10);
     let mut rebuild_gpu = false;
     while !stop.load(Ordering::Relaxed) {
         for c in cmds.try_iter() {
@@ -348,37 +446,36 @@ fn receive(sock: UdpSocket, hwnd: isize, title: String, size: Arc<AtomicU64>, cm
                             if l.wrapping_sub(id) > 64 {
                                 // far in the past: the sender restarted, resync on its next keyframe
                                 last_done = None;
-                                cur = None;
+                                cur.active = false;
                                 need_key = true;
                             } else {
                                 break 'packet; // late packet of a frame we already finished or dropped
                             }
                         }
                     }
-                    if cur.as_ref().is_some_and(|f| newer(f.id, id)) {
+                    if cur.active && newer(cur.id, id) {
                         break 'packet;
                     }
-                    if cur.as_ref().is_none_or(|f| f.id != id) {
-                        if cur.is_some() {
+                    if !cur.active || cur.id != id {
+                        if cur.active {
                             need_key = true; // previous frame never completed
                             lost += 1;
                         }
-                        cur = Some(Frame { id, flags: buf[8], chunks: vec![Vec::new(); count], got: 0, started: Instant::now() });
+                        cur.reset(id, buf[8], count);
                     }
-                    let f = cur.as_mut().unwrap();
-                    if f.chunks.len() != count || !f.chunks[idx].is_empty() {
+                    if cur.count != count || !cur.push(idx, &buf[HDR..n]) {
                         break 'packet;
                     }
-                    f.chunks[idx] = buf[HDR..n].to_vec();
-                    f.got += 1;
-                    if f.got == count {
-                        let f = cur.take().unwrap();
-                        if last_done.is_some_and(|l| f.id != l.wrapping_add(1)) {
+                    if cur.got == cur.count {
+                        let fid = cur.id;
+                        let fflags = cur.flags;
+                        let au = cur.finish();
+                        if last_done.is_some_and(|l| fid != l.wrapping_add(1)) {
                             need_key = true; // whole frames went missing
                             lost += 1;
                         }
-                        last_done = Some(f.id);
-                        let (key, codec) = (f.flags & 1 != 0, (f.flags >> 1) & 7);
+                        last_done = Some(fid);
+                        let (key, codec) = (fflags & 1 != 0, (fflags >> 1) & 7);
                         if key {
                             need_key = false;
                             if dec.as_ref().is_none_or(|d| d.codec != codec) {
@@ -393,7 +490,7 @@ fn receive(sock: UdpSocket, hwnd: isize, title: String, size: Arc<AtomicU64>, cm
                         }
                         if let (false, Some(d)) = (need_key, dec.as_mut()) {
                             let t = Instant::now();
-                            match d.decode(&f.chunks.concat()) {
+                            match d.decode(au) {
                                 Ok(Some(pic)) => {
                                     dec_time += t.elapsed();
                                     drawn = size();
@@ -425,8 +522,8 @@ fn receive(sock: UdpSocket, hwnd: isize, title: String, size: Arc<AtomicU64>, cm
             }
         }
         // Checked on every pass, not only when idle: a stream of unrelated packets must not keep a stale frame alive.
-        if cur.as_ref().is_some_and(|f| f.started.elapsed() > FRAME_DEADLINE) {
-            cur = None;
+        if cur.active && cur.started.elapsed() > FRAME_DEADLINE {
+            cur.active = false;
             need_key = true;
             lost += 1;
         }
@@ -436,7 +533,7 @@ fn receive(sock: UdpSocket, hwnd: isize, title: String, size: Arc<AtomicU64>, cm
             let _ = sock.set_nonblocking(true);
             while sock.recv_from(&mut buf).is_ok() {}
             let _ = sock.set_nonblocking(false);
-            cur = None;
+            cur.active = false;
             need_key = true;
             lost += 1;
         }
@@ -478,7 +575,10 @@ fn receive(sock: UdpSocket, hwnd: isize, title: String, size: Arc<AtomicU64>, cm
         } else {
             Duration::from_millis(10)
         };
-        let _ = sock.set_read_timeout(Some(timeout));
+        if timeout != last_timeout {
+            let _ = sock.set_read_timeout(Some(timeout));
+            last_timeout = timeout;
+        }
         if let Some(p) = peer {
             if settings_sent.is_none_or(|t| t.elapsed() > Duration::from_secs(2)) {
                 for s in settings.values() {
@@ -547,7 +647,7 @@ unsafe fn set_fullscreen(hwnd: HWND, st: &State, on: bool) {
 }
 
 /// Native popup menu at the cursor (or the window corner if the cursor is elsewhere).
-unsafe fn show_menu(hwnd: HWND, st: &State) {
+fn show_menu(hwnd: HWND, st: &State) {
     let s = st.s.borrow().clone();
     let id = unsafe {
         let item = |m: HMENU, on: bool, id: usize, text: &str| {
@@ -666,12 +766,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             // Minimized reports 0x0; keep the last real size so the swapchain isn't rebuilt at zero (black on restore).
             // The Mac stops encoding this display while minimized (V0) and sends a fresh keyframe on restore (V1, K).
             WM_SIZE if wp.0 == 1 => {
+                crate::priority::set_viewer_active(&st.active, false);
                 if !st.minimized.replace(true) {
                     let _ = st.cmd.send(b"V0".to_vec());
                 }
                 LRESULT(0)
             } // SIZE_MINIMIZED
             WM_SIZE => {
+                crate::priority::set_viewer_active(&st.active, true);
                 if st.minimized.replace(false) {
                     let _ = st.cmd.send(b"V1".to_vec());
                     let _ = st.cmd.send(b"K".to_vec());
@@ -716,6 +818,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             _ => DefWindowProcW(hwnd, msg, wp, lp),
         }
     }
+
 }
 
 #[cfg(test)]
