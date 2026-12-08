@@ -1,0 +1,74 @@
+//! ScreenBridge for Linux (KDE Wayland): shows a Mac's extra displays on this machine's monitors, and takes
+//! keyboard and mouse from a computer named in kvm.json (kvm.rs), which can also show an extra monitor of this one (share.rs).
+//!   screenbridge                  link to the Mac; turn displays on from the Mac's menu
+//!   screenbridge --on             same, and turn every display on once linked
+//!   screenbridge --view PORT N    one bare viewer on monitor N, for testing with tools/test_sender.py
+//! Add --windowed to --view for a window. SB_VERBOSE=1 prints statistics. Settings: ~/.config/ScreenBridge/config.json
+
+#[path = "../../windows/src/config.rs"]
+#[allow(dead_code)]
+mod config;
+#[path = "../../windows/src/cursor.rs"]
+#[allow(dead_code)]
+mod cursor;
+mod kvm;
+#[path = "../../windows/src/session.rs"]
+#[allow(dead_code)]
+mod session;
+mod share;
+mod video;
+mod viewer;
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
+
+fn main() {
+    // session.rs introduces this machine by COMPUTERNAME. Set before any other thread exists.
+    if let Ok(h) = std::fs::read_to_string("/proc/sys/kernel/hostname") {
+        unsafe { std::env::set_var("COMPUTERNAME", h.trim()) };
+    }
+    let rx = viewer::init();
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(i) = args.iter().position(|a| a == "--view") {
+        let port = args.get(i + 1).and_then(|p| p.parse().ok()).unwrap_or(config::FIRST_VIDEO_PORT);
+        let monitors = config::monitors();
+        let m = args.get(i + 2).and_then(|n| n.parse::<usize>().ok()).and_then(|n| monitors.get(n)).or(monitors.first()).expect("no monitors");
+        let cfg = config::Config::load();
+        let settings = viewer::Settings {
+            mbps: cfg.mbps,
+            codec: cfg.codec,
+            fps120: cfg.fps == 120,
+            speed: cfg.speed,
+            low_latency_rc: cfg.low_latency_rc,
+            cursor_overlay: cfg.cursor_overlay,
+        };
+        let spec = viewer::Spec { id: 0, display: 0, port, peer: None, monitor: m.rect, fullscreen: !args.iter().any(|a| a == "--windowed"), title: format!("ScreenBridge :{port}"), settings, cursors: Arc::default() };
+        let (tx, _closed) = mpsc::channel();
+        let _h = viewer::open(spec, tx).expect("UDP port in use");
+        viewer::run(rx, true);
+        return;
+    }
+
+    kvm::start();
+    let (cmd, cmds) = mpsc::channel();
+    let macs = session::Macs::default();
+    let state = session::new_state();
+    let (m, s, c) = (macs.clone(), state.clone(), cmd.clone());
+    std::thread::spawn(move || session::discover(m));
+    let turn_on = AtomicBool::new(args.iter().any(|a| a == "--on"));
+    let link = std::thread::spawn(move || {
+        session::run(macs, cmds, s.clone(), || {
+            let mut s = s.lock().unwrap();
+            println!("{:?} {:?}", s.status, s.displays);
+            if let Some((title, text)) = s.balloon.take() {
+                println!("{title}: {text}");
+            }
+            if matches!(s.status, session::Status::Linked(_)) && turn_on.swap(false, Ordering::Relaxed) {
+                let _ = c.send(session::Command::SetAll(true));
+            }
+        })
+    });
+    viewer::run(rx, false); // until Ctrl+C
+    let _ = cmd.send(session::Command::Quit);
+    let _ = link.join();
+}

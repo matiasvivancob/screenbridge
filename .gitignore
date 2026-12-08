@@ -1,4 +1,5 @@
 /windows/target*/
+/linux/target/
 /dist/
 /mac/build/
 *.log

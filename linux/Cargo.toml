@@ -1,0 +1,13 @@
+[package]
+name = "screenbridge"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+base64 = "0.23.1"
+sdl3-sys = { version = "0.7.3", features = ["use-pkg-config"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.152"
+
+[build-dependencies]
+cc = "1"

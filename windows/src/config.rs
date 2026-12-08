@@ -2,9 +2,21 @@
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+#[cfg(windows)]
 use windows::Win32::Foundation::{LPARAM, RECT};
+#[cfg(windows)]
 use windows::Win32::Graphics::Gdi::*;
+#[cfg(windows)]
 use windows::core::BOOL;
+
+#[cfg(not(windows))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RECT {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
 
 pub const CONTROL_PORT: u16 = 47800;
 pub const DISCOVERY_PORT: u16 = 47801;
@@ -127,12 +139,14 @@ impl Default for DisplayCfg {
 }
 
 /// Where settings live. Portable mode: a `portable.txt` next to the exe keeps everything in `data\` beside it
-/// (so the folder can be moved or run from a USB stick); otherwise %APPDATA%\ScreenBridge.
+/// (so the folder can be moved or run from a USB stick); otherwise %APPDATA%\ScreenBridge
+/// (Linux: ~/.config/ScreenBridge).
 pub fn dir() -> PathBuf {
     let portable = std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.to_path_buf())).filter(|p| p.join("portable.txt").exists());
     let d = match portable {
         Some(p) => p.join("data"),
-        None => PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default()).join("ScreenBridge"),
+        None if cfg!(windows) => PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default()).join("ScreenBridge"),
+        None => PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config/ScreenBridge"),
     };
     let _ = std::fs::create_dir_all(&d);
     d
@@ -228,6 +242,7 @@ impl Monitor {
 }
 
 /// Model name from the monitor's EDID (display descriptor 0xFC), read from the registry via the device-interface path.
+#[cfg(windows)]
 fn edid_name(device: &str) -> Option<String> {
     use windows::Win32::System::Registry::*;
     let mut p = device.split('#');
@@ -245,6 +260,7 @@ fn edid_name(device: &str) -> Option<String> {
 }
 
 /// PC monitors in physical pixels (call after the process is per-monitor DPI aware).
+#[cfg(windows)]
 pub fn monitors() -> Vec<Monitor> {
     unsafe extern "system" fn cb(m: HMONITOR, _: HDC, _: *mut RECT, out: LPARAM) -> BOOL {
         let mut mi = MONITORINFOEXW::default();
@@ -267,6 +283,9 @@ pub fn monitors() -> Vec<Monitor> {
     v.sort_by_key(|m| (m.rect.left, m.rect.top)); // left-to-right, like the physical desk
     v
 }
+
+#[cfg(not(windows))]
+pub use crate::viewer::monitors;
 
 fn random_id() -> String {
     use std::hash::{BuildHasher, Hasher};
