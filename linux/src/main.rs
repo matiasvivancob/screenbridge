@@ -13,6 +13,8 @@ mod config;
 #[allow(dead_code)]
 mod cursor;
 mod kvm;
+#[path = "../../windows/src/loss.rs"]
+mod loss;
 #[path = "../../windows/src/probe.rs"]
 #[allow(dead_code)] // statistics are Windows-only for now; Linux uses the probe reply
 mod probe;

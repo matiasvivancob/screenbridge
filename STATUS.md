@@ -2,6 +2,15 @@
 
 Last updated: 2026-12-10. Update this whenever state changes.
 
+## 2026-12-10: video loss recovery: FEC parity + optional LTR (worktree `wt-loss-recovery`, uncommitted; Rust type-checked and tested, Swift not compiled, nothing run)
+- Why: a lost chunk cost a keyframe (200-400 KB, 16-32 ms on the 100 Mbit dongle), the main stutter cascade.
+- FEC (on by default once both ends have it): the viewer (PC and Linux) announces `X3` with its settings; the Mac then sends XOR parity (side-channel kind `0x04`) after each frame, one per 20 chunks, interleaved (pref `net.fec`, 0 = off). The viewer rebuilds one lost chunk per group with no round trip. Old viewers never send `X`, so they get no parity; old Macs ignore `X`/`A`/`R`. Swift checks a shared test vector at the first `X` (log `video: FEC self-test passed`) and sends no parity if it fails.
+- LTR (off; Mac pref `enc.ltr` = true): low-latency encoder + `kVTCompressionPropertyKey_EnableLTR`. LTR frames carry flags bit4; the viewer answers `A<id>`, the Mac passes those tokens back to the encoder. After a loss the viewer sends `R<id>` (twice, then `K`); the Mac forces an LTR refresh (flags bit5), a P-frame the viewer decodes after the gap. Needs low-latency rate control, which measured ~2.5 ms slower encode (2026-11-15), and is unverified with Media Foundation's HEVC decoder.
+- Stats: Mac `latency display N` line adds `ltr N req K../R.. fec x%`; PC `bench.csv` `video,` rows add `fec_recovered,ltr_refreshes,ltr_requests` (at the end); PC/Linux title shows "N repaired, N refreshed".
+- Code: `windows/src/loss.rs` (shared with Linux; 5 tests), `viewer.rs` (Windows `FrameBuffer::add_parity`, Linux `Frame::add_parity`), `mac/Sources/Display/Screen.swift` (`FECEncoder`, `requestRefresh`, LTR tokens). `tools/fec/vector.py` = independent test vector.
+
+## 2026-12-10: VideoToolbox latency benchmark `tools/vtbench/` (written in a Linux container; not yet compiled or run)
+- Standalone Swift CLI to find the real HEVC encode floor on the M1 Pro and why the app sees ~7 ms vs ~1.7 ms synthetic: formats/content/resolution, back-to-back and throughput, a one-at-a-time settings sweep, desktop-like cadence x timestamp style, idle gaps (0/50/200/1000 ms), 3 sessions at once, and (`--sck`) real ScreenCaptureKit surfaces vs copies. `sh tools/vtbench/build.sh && tools/vtbench/vtbench` (~2.5 min, `--quick` ~30 s); README in the folder.
 
 ## 2026-12-10: Linux machines as full clients (0.3.0-beta.3)
 - Home lists the Deck and the server as clients (`config.json` `linux_client` = its id; empty = the Mac). Start sharing with one: no Mac link; the PC opens a viewer (`viewer::open_tcp`) on the first enabled display's monitor that connects to its share server (TCP 47813, `i <pc_id>`, `s w h w`, `h` every second, length-prefixed H.264 NALs), and the keyboard and mouse go to it at once (`kvm::set_client`/`go_client`, the Deck path). The switch hotkey toggles to it; Pause/Break comes back and minimizes the viewer. Start adds the machine to `kvm.json` `machines` if missing.

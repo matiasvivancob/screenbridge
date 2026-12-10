@@ -4,6 +4,7 @@
 //! loop on their own threads, so several can run in one process. Wire format: docs/PROTOCOL.md.
 
 use crate::cursor::{self, CursorImage, CursorState, CursorStore};
+use crate::loss;
 use crate::probe::{self, Probe};
 use crate::video;
 use std::cell::{Cell, RefCell};
@@ -214,6 +215,8 @@ struct FrameBuffer {
     data: Vec<u8>,
     seen: Vec<bool>,
     last_tmp: Vec<u8>,
+    /// FEC parity received for this frame, by group (docs/PROTOCOL.md "Loss recovery").
+    parity: Vec<Option<loss::Parity>>,
 }
 
 impl FrameBuffer {
@@ -230,6 +233,7 @@ impl FrameBuffer {
             data: Vec::new(),
             seen: Vec::new(),
             last_tmp: Vec::new(),
+            parity: Vec::new(),
         }
     }
 
@@ -245,6 +249,53 @@ impl FrameBuffer {
         self.seen.clear();
         self.seen.resize(count, false);
         self.last_tmp.clear();
+        self.parity.clear();
+    }
+
+    /// The bytes of chunk `idx`, if it arrived.
+    fn chunk(&self, idx: usize) -> Option<&[u8]> {
+        if idx >= self.count || !self.seen[idx] {
+            return None;
+        }
+        if idx + 1 < self.count {
+            let off = idx * self.chunk_size;
+            Some(&self.data[off..off + self.chunk_size])
+        } else if !self.last_tmp.is_empty() {
+            Some(&self.last_tmp) // arrived before the chunk size was known; `finish` moves it into place
+        } else {
+            let off = idx * self.chunk_size;
+            Some(&self.data[off..off + self.last_len])
+        }
+    }
+
+    /// Keeps a parity packet of this frame and rebuilds what it can. Returns the number of chunks rebuilt (0 or 1).
+    fn add_parity(&mut self, p: loss::Parity) -> u32 {
+        if p.count != self.count || self.parity.first().is_some_and(|_| self.parity.len() != p.groups) {
+            return 0;
+        }
+        if self.count > 1 && self.chunk_size == 0 {
+            // Only the last chunk (kept in last_tmp) or nothing arrived so far: the parity says how big the others are.
+            self.chunk_size = p.chunk;
+            let need = self.count * p.chunk;
+            if self.data.len() < need {
+                self.data.resize(need, 0);
+            }
+        } else if self.count > 1 && self.chunk_size != p.chunk {
+            return 0; // not this frame's layout
+        }
+        if self.parity.is_empty() {
+            self.parity.resize(p.groups, None);
+        }
+        let g = p.group;
+        self.parity[g] = Some(p);
+        self.recover(g)
+    }
+
+    /// Rebuilds the one missing chunk of group `g`, if its parity is here and exactly one is missing.
+    fn recover(&mut self, g: usize) -> u32 {
+        let Some(p) = self.parity.get(g).and_then(|p| p.as_ref()) else { return 0 };
+        let Some((idx, bytes)) = p.recover(|i| self.chunk(i)) else { return 0 };
+        self.push(idx, &bytes) as u32
     }
 
     fn push(&mut self, idx: usize, payload: &[u8]) -> bool {
@@ -283,6 +334,14 @@ impl FrameBuffer {
             }
         }
         true
+    }
+
+    /// `push` of a received chunk, then FEC for its group (parity normally comes last, but UDP may reorder).
+    fn push_and_recover(&mut self, idx: usize, payload: &[u8]) -> Option<u32> {
+        if !self.push(idx, payload) {
+            return None;
+        }
+        Some(if self.parity.is_empty() { 0 } else { self.recover(idx % self.parity.len()) })
     }
 
     fn finish(&mut self) -> &[u8] {
@@ -409,10 +468,14 @@ fn receive(sock: UdpSocket, hwnd: isize, title: String, size: Arc<AtomicU64>, cm
     let mut settings_sent: Option<Instant> = None; // settings ride on UDP with no ack, so they are repeated every 2 s
     let mut last_req = Instant::now() - Duration::from_secs(1);
     let mut key_tries = 0u32;
+    let mut user_key = false; // the user asked for a refresh: a keyframe, never an LTR refresh
+    let mut ltr = loss::Ltr::default();
+    // Tell the Mac we take FEC parity and LTR refresh (docs/PROTOCOL.md "Loss recovery"); older Macs ignore it.
+    settings.insert(b'X', loss::CAPABILITIES.as_bytes().to_vec());
     let mut probe = Probe::new();
     probe.set_bench(crate::config::dir().join("bench.txt").exists());
     let (mut frames, mut bytes, mut dec_time, mut stat_t) = (0u32, 0usize, Duration::ZERO, Instant::now());
-    let (mut present_time, mut lost) = (Duration::ZERO, 0u32);
+    let (mut present_time, mut lost, mut repaired, mut refreshes) = (Duration::ZERO, 0u32, 0u32, 0u32);
     let mut status = String::from("waiting for the Mac…");
     let mut mac = String::new();
     set_title(&status);
@@ -423,6 +486,7 @@ fn receive(sock: UdpSocket, hwnd: isize, title: String, size: Arc<AtomicU64>, cm
         for c in cmds.try_iter() {
             if c == b"K" {
                 need_key = true;
+                user_key = true;
                 key_tries = 0;
                 last_req = Instant::now() - Duration::from_secs(1);
             } else if let Some(&key) = c.first() {
@@ -482,41 +546,67 @@ fn receive(sock: UdpSocket, hwnd: isize, title: String, size: Arc<AtomicU64>, cm
                                     let _ = sock.send_to(t.as_bytes(), from);
                                 }
                             }
+                            loss::KIND => {
+                                // FEC parity (sent after the frame's chunks): may complete the current frame, or
+                                // rebuild a frame whose only chunk was lost.
+                                let Some(p) = loss::Parity::parse(&buf[HDR..n]) else { break 'packet };
+                                if last_done.is_some_and(|l| !newer(id, l)) || cur.active && newer(cur.id, id) {
+                                    break 'packet; // a frame already finished or dropped
+                                }
+                                if !cur.active || cur.id != id {
+                                    if cur.active {
+                                        need_key = true; // previous frame never completed
+                                        lost += 1;
+                                        probe.dropped();
+                                    }
+                                    cur.reset(id, p.flags, p.count, at);
+                                    probe.first(id, at);
+                                }
+                                let r = cur.add_parity(p);
+                                repaired += r;
+                                probe.recovered(r);
+                            }
                             _ => {}
                         }
-                        break 'packet;
-                    }
-                    if idx >= count || count > MAX_CHUNKS {
-                        break 'packet;
-                    }
-                    if let Some(l) = last_done {
-                        if !newer(id, l) {
-                            if l.wrapping_sub(id) > 64 {
-                                // far in the past: the sender restarted, resync on its next keyframe
-                                last_done = None;
-                                cur.active = false;
-                                need_key = true;
-                            } else {
-                                break 'packet; // late packet of a frame we already finished or dropped
+                        if buf[HDR] != loss::KIND {
+                            break 'packet;
+                        }
+                    } else {
+                        if idx >= count || count > MAX_CHUNKS {
+                            break 'packet;
+                        }
+                        if let Some(l) = last_done {
+                            if !newer(id, l) {
+                                if l.wrapping_sub(id) > 64 {
+                                    // far in the past: the sender restarted, resync on its next keyframe
+                                    last_done = None;
+                                    cur.active = false;
+                                    need_key = true;
+                                } else {
+                                    break 'packet; // late packet of a frame we already finished or dropped
+                                }
                             }
                         }
-                    }
-                    if cur.active && newer(cur.id, id) {
-                        break 'packet;
-                    }
-                    if !cur.active || cur.id != id {
-                        if cur.active {
-                            need_key = true; // previous frame never completed
-                            lost += 1;
-                            probe.dropped();
+                        if cur.active && newer(cur.id, id) {
+                            break 'packet;
                         }
-                        cur.reset(id, buf[8], count, at);
-                        probe.first(id, at);
+                        if !cur.active || cur.id != id {
+                            if cur.active {
+                                need_key = true; // previous frame never completed
+                                lost += 1;
+                                probe.dropped();
+                            }
+                            cur.reset(id, buf[8], count, at);
+                            probe.first(id, at);
+                        }
+                        if cur.count != count {
+                            break 'packet;
+                        }
+                        let Some(r) = cur.push_and_recover(idx, &buf[HDR..n]) else { break 'packet };
+                        repaired += r;
+                        probe.recovered(r);
                     }
-                    if cur.count != count || !cur.push(idx, &buf[HDR..n]) {
-                        break 'packet;
-                    }
-                    if cur.got == cur.count {
+                    if cur.active && cur.got == cur.count {
                         let fid = cur.id;
                         let fflags = cur.flags;
                         let au = cur.finish();
@@ -530,6 +620,8 @@ fn receive(sock: UdpSocket, hwnd: isize, title: String, size: Arc<AtomicU64>, cm
                         if key {
                             need_key = false;
                             key_tries = 0;
+                            user_key = false;
+                            ltr.reset(); // an IDR empties the decoder's references
                             if dec.as_ref().is_none_or(|d| d.codec != codec) {
                                 dec = match video::Decoder::new(&gpu.device, codec) {
                                     Ok(d) => Some(d),
@@ -542,12 +634,19 @@ fn receive(sock: UdpSocket, hwnd: isize, title: String, size: Arc<AtomicU64>, cm
                                 worked = Instant::now();
                             }
                         }
+                        if need_key && !key && !user_key && dec.is_some() && ltr.accepts(fflags) {
+                            // LTR refresh: references only pictures this decoder acknowledged, so it ends the wait.
+                            need_key = false;
+                            key_tries = 0;
+                            refreshes += 1;
+                            probe.refresh();
+                        }
                         if need_key || dec.is_none() {
                             probe.dropped(); // complete, but undecodable until the next keyframe
                         }
                         if let (false, Some(d)) = (need_key, dec.as_mut()) {
                             let t = Instant::now();
-                            match d.decode(au, fid) {
+                            let ok = match d.decode(au, fid) {
                                 Ok(Some(pic)) => {
                                     let decoded = Instant::now();
                                     dec_time += decoded - t;
@@ -570,14 +669,20 @@ fn receive(sock: UdpSocket, hwnd: isize, title: String, size: Arc<AtomicU64>, cm
                                     }
                                     last = Some(pic);
                                     frames += 1;
+                                    true
                                 }
-                                Ok(None) => {}
+                                Ok(None) => true,
                                 Err(e) => {
                                     need_key = true;
+                                    ltr.reset();
                                     probe.dropped();
                                     // Kept in the title (the "decoder error" prefix survives the once-a-second refresh).
                                     status = format!("decoder error: {e}");
+                                    false
                                 }
+                            };
+                            if ok && let Some(a) = ltr.decoded(fid, fflags) {
+                                let _ = sock.send_to(a.as_bytes(), from);
                             }
                         }
                     }
@@ -642,6 +747,7 @@ fn receive(sock: UdpSocket, hwnd: isize, title: String, size: Arc<AtomicU64>, cm
                 Ok(g) => {
                     gpu = g;
                     dec = None;
+                    ltr.reset();
                     last = None;
                     cursor_drawn = false;
                     need_key = true;
@@ -670,13 +776,19 @@ fn receive(sock: UdpSocket, hwnd: isize, title: String, size: Arc<AtomicU64>, cm
                 settings_sent = Some(Instant::now());
             }
             // Each keyframe is a burst of hundreds of packets on a link the three displays share, so: none while a
-            // keyframe is still arriving, and 200, 400, then every 800 ms while one is missing.
+            // keyframe is still arriving, and 200, 400, then every 800 ms while one is missing. With LTR the first two
+            // requests are `R` (a small refresh frame), then `K`.
             let key_arriving = cur.active && cur.flags & 1 != 0;
             if need_key && !key_arriving && last_req.elapsed() > Duration::from_millis(200 << key_tries.min(2)) {
-                let _ = sock.send_to(b"K", p);
+                let req = ltr.request(key_tries, user_key);
+                let _ = sock.send_to(req.as_bytes(), p);
                 last_req = Instant::now();
                 key_tries += 1;
-                probe.key_request();
+                if req == "K" {
+                    probe.key_request();
+                } else {
+                    probe.refresh_request();
+                }
             }
         }
         if stat_t.elapsed() >= Duration::from_secs(1) {
@@ -684,12 +796,13 @@ fn receive(sock: UdpSocket, hwnd: isize, title: String, size: Arc<AtomicU64>, cm
             if frames > 0 {
                 let codec = dec.as_ref().map_or("H.264", |d| crate::config::Codec::from_id(d.codec).label());
                 status = format!(
-                    "{:.0} fps · {mac} · decode {:.1} ms · present {:.1} ms · {:.1} Mbps · {codec}{}",
+                    "{:.0} fps · {mac} · decode {:.1} ms · present {:.1} ms · {:.1} Mbps · {codec}{}{}",
                     frames as f64 / secs,
                     dec_time.as_secs_f64() * 1000.0 / frames as f64,
                     present_time.as_secs_f64() * 1000.0 / frames as f64,
                     bytes as f64 * 8.0 / secs / 1e6,
-                    if lost > 0 { format!(" · {lost} lost") } else { String::new() }
+                    if lost > 0 { format!(" · {lost} lost") } else { String::new() },
+                    if repaired + refreshes > 0 { format!(" · {repaired} repaired, {refreshes} refreshed") } else { String::new() }
                 );
             } else if peer.is_some() && !status.starts_with("decoder error") {
                 status = "idle (screen unchanged)".into();
@@ -720,7 +833,7 @@ fn receive(sock: UdpSocket, hwnd: isize, title: String, size: Arc<AtomicU64>, cm
                 }
             }
             set_title(&status);
-            (frames, bytes, dec_time, present_time, lost, stat_t) = (0, 0, Duration::ZERO, Duration::ZERO, 0, Instant::now());
+            (frames, bytes, dec_time, present_time, lost, repaired, refreshes, stat_t) = (0, 0, Duration::ZERO, Duration::ZERO, 0, 0, 0, Instant::now());
         }
     }
 }
@@ -1075,6 +1188,40 @@ mod tests {
 
     fn image() -> CursorImage {
         CursorImage { w: 1, h: 1, hx: 0, hy: 0, bgra: vec![255; 4] }
+    }
+
+    /// Every single lost chunk is rebuilt by FEC, whatever the arrival order and wherever the parity lands
+    /// (the last chunk first, before the chunk size is known, is the awkward case).
+    #[test]
+    fn frame_buffer_fec() {
+        for n in [1usize, 700, 1401, 5000, 41_234] {
+            let f: Vec<u8> = (0..n).map(|i| (i * 13 + 1) as u8).collect();
+            let count = n.div_ceil(1400);
+            let parity: Vec<_> = loss::encode(&f, 1400, 20, 3).iter().map(|p| loss::Parity::parse(p).unwrap()).collect();
+            for lost in 0..count {
+                for rev in [false, true] {
+                    let mut order: Vec<usize> = (0..count).filter(|&i| i != lost).collect();
+                    if rev {
+                        order.reverse();
+                    }
+                    for at in [0, order.len()] {
+                        let mut fb = FrameBuffer::new();
+                        fb.reset(1, 3, count, Instant::now());
+                        for (k, &i) in order.iter().enumerate() {
+                            if k == at {
+                                parity.iter().for_each(|p| _ = fb.add_parity(p.clone()));
+                            }
+                            fb.push_and_recover(i, &f[i * 1400..(i * 1400 + 1400).min(n)]);
+                        }
+                        if at == order.len() {
+                            parity.iter().for_each(|p| _ = fb.add_parity(p.clone()));
+                        }
+                        assert_eq!(fb.got, count, "n {n} lost {lost} rev {rev} parity at {at}");
+                        assert_eq!(fb.finish(), &f[..]);
+                    }
+                }
+            }
+        }
     }
 
     #[test]

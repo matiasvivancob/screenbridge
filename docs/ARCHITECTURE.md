@@ -55,6 +55,9 @@ Decisions worth knowing:
 - **Still-picture refinement.** After 4+ frames of motion and 300 ms of stillness the last picture is encoded twice more
   (pref `enc.refine`), so a screen that stops after a scroll doesn't keep the coarse motion-quality frame forever.
 - **Encoder:** no periodic keyframes, `MaxFrameDelayCount` 0 (pref `enc.delay0`), power efficiency off.
+- **Loss recovery** (PROTOCOL.md): XOR parity after each frame for viewers that announce `X` (pref `net.fec`, one
+  parity per 20 chunks) rebuilds one lost chunk per group with no round trip; optional VideoToolbox long-term references
+  (pref `enc.ltr`, off) answer a viewer's `R` with a small refresh P-frame instead of a keyframe.
 
 ## PC (`windows/src`)
 
@@ -83,7 +86,8 @@ Decisions worth knowing:
 - **One long-lived link, short-lived viewers.** Windows, the D3D device and the decoder exist only while a display is on;
   the idle cost is a socket and a 2-second ping.
 - **Settings is a separate process** (`screenbridge.exe --settings`): the tray stays tiny and a UI crash can't stop a session.
-- **Late/damaged frames are dropped, not waited for**: any gap marks the stream "needs keyframe" and requests one.
+- **Late/damaged frames are dropped, not waited for**: any gap marks the stream "needs keyframe" and requests one,
+  after FEC parity (`windows/src/loss.rs`) failed to rebuild it; with LTR the request is `R` (refresh frame) first.
 - **PC → Mac settings are replayed** whenever the sender's address changes, so a restarted Mac picks up the viewer's choices.
 
 ## KVM (keyboard, mouse, clipboard, iPad)
