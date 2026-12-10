@@ -31,8 +31,6 @@ pub struct Config {
     pub mac_name: String,
     /// Manual "host" or "host:port", used instead of discovery when set (other subnets, VPNs).
     pub mac_address: String,
-    /// Link to the Mac in the background as soon as ScreenBridge starts (no displays are turned on by this).
-    pub auto_connect: bool,
     pub displays: Vec<DisplayCfg>,
     pub codec: Codec,
     pub mbps: u32,
@@ -130,7 +128,6 @@ impl Default for Config {
             pc_id: random_id(),
             mac_name: String::new(),
             mac_address: String::new(),
-            auto_connect: true,
             // One virtual display per PC monitor, at that monitor's resolution.
             displays: monitors()
                 .into_iter()

@@ -61,7 +61,6 @@ const CLIP_MAX: usize = 8_000_000;
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
 pub struct KvmCfg {
-    pub enabled: bool,
     pub host: String,
     pub port: u16,
     /// Pointer speed multiplier on top of Windows' own acceleration.
@@ -102,7 +101,7 @@ pub struct KvmCfg {
 
 impl Default for KvmCfg {
     fn default() -> Self {
-        KvmCfg { enabled: false, host: "auto".into(), port: 47812, gain: 1.0, raw: true, clip: true, side: "bottom".into(), offset: None, mods: [0, 2, 1], hotkey: "Ctrl+Shift+Alt+Home".into(), machines: Vec::new(), deck: String::new(), deck_hotkey: String::new(), ipad_side: "bottom".into(), ipad_screen: None, edge_continuity: true, ipad_without_edge: false, screen_change: true, poll_ms: 1 }
+        KvmCfg { host: "auto".into(), port: 47812, gain: 1.0, raw: true, clip: true, side: "bottom".into(), offset: None, mods: [0, 2, 1], hotkey: "Ctrl+Shift+Alt+Home".into(), machines: Vec::new(), deck: String::new(), deck_hotkey: String::new(), ipad_side: "bottom".into(), ipad_screen: None, edge_continuity: true, ipad_without_edge: false, screen_change: true, poll_ms: 1 }
     }
 }
 
@@ -448,6 +447,8 @@ static STATE: LazyLock<Mutex<KvmState>> = LazyLock::new(|| Mutex::new(load_state
 static LINK: LazyLock<RwLock<Arc<Link>>> = LazyLock::new(|| RwLock::new(Arc::new(Link::default())));
 /// --kvm: run whatever kvm.json says.
 static FORCE: AtomicBool = AtomicBool::new(false);
+/// On only while the user is sharing (Start sharing in the main window or tray); never saved, so a start is always off.
+static SHARING: AtomicBool = AtomicBool::new(false);
 static REMOTE: AtomicBool = AtomicBool::new(false);
 static CONNECTED: AtomicBool = AtomicBool::new(false);
 /// The connection is (or is about to be) to the Deck instead of the Mac; WAIT: until it answers.
@@ -521,7 +522,7 @@ fn cfg() -> std::sync::RwLockReadGuard<'static, KvmCfg> {
 }
 
 fn enabled() -> bool {
-    FORCE.load(SeqCst) || cfg().enabled
+    FORCE.load(SeqCst) || SHARING.load(SeqCst)
 }
 
 fn link() -> Arc<Link> {
@@ -635,7 +636,7 @@ fn reload(new: KvmCfg) {
             std::thread::sleep(Duration::from_millis(200));
             reconnect("disabled");
         });
-    } else if old.host != new.host || old.port != new.port || (DECK.load(SeqCst) && old.machines != new.machines) || !old.enabled {
+    } else if old.host != new.host || old.port != new.port || (DECK.load(SeqCst) && old.machines != new.machines) {
         reconnect("settings changed");
     }
     post_hook(WM_REHOOK, 0);
@@ -643,12 +644,23 @@ fn reload(new: KvmCfg) {
     notify();
 }
 
-/// Tray toggle.
+/// Start/Stop sharing. The Mac to drive is the one `resolve_host` picks (config `mac_name`).
 pub fn set_enabled(on: bool) {
-    let mut c = cfg().clone();
-    c.enabled = on;
-    let _ = c.save();
-    reload(c);
+    if !SHARING.swap(on, SeqCst) && !on {
+        return;
+    }
+    if on {
+        reconnect("sharing started"); // also when already sharing: the user may have picked another Mac
+    } else {
+        post_hook(WM_LEAVE, 1);
+        std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_millis(200));
+            reconnect("sharing stopped");
+        });
+    }
+    post_hook(WM_REHOOK, 0);
+    apply(false);
+    notify();
 }
 
 /// Asks the Mac app to restart too; false when the Mac isn't linked.

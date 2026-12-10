@@ -100,7 +100,8 @@ pub struct LinkState {
 }
 
 pub enum Command {
-    Connect,
+    /// Start sharing: connect and turn every enabled display on.
+    Start,
     Disconnect,
     Toggle(usize, bool),
     SetAll(bool),
@@ -123,14 +124,19 @@ enum Outcome {
 /// The link thread. `notify` is called after every state change.
 pub fn run(macs: Macs, cmds: Receiver<Command>, state: Shared, notify: impl Fn()) {
     let cursors = Arc::new(CursorStore::default());
-    let mut connect = Config::load().auto_connect;
+    // Never at startup: the link comes up only when the user starts sharing.
+    let mut connect = false;
     // Displays the user had on, restored after a reconnect (Mac woke from sleep, network blip).
     let mut remembered: HashSet<usize> = HashSet::new();
     loop {
         if !connect {
             set(&state, &notify, Status::Off, true);
             match cmds.recv_timeout(Duration::from_millis(500)) {
-                Ok(Command::Connect) => connect = true,
+                Ok(Command::Start) => {
+                    connect = true;
+                    // Restored as "what was on before", which turns them all on once linked.
+                    remembered = Config::load().displays.iter().enumerate().filter(|(_, d)| d.enabled).map(|(i, _)| i).collect();
+                }
                 Ok(Command::Quit) | Err(mpsc::RecvTimeoutError::Disconnected) => return,
                 _ => {}
             }
@@ -150,7 +156,7 @@ pub fn run(macs: Macs, cmds: Receiver<Command>, state: Shared, notify: impl Fn()
                             break;
                         }
                         Ok(Command::Quit) | Err(mpsc::RecvTimeoutError::Disconnected) => return,
-                        Ok(Command::Connect) => break,
+                        Ok(Command::Start) => break,
                         _ => {}
                     }
                 }
@@ -247,7 +253,7 @@ fn link_once(macs: &Macs, cmds: &Receiver<Command>, state: &Shared, notify: &imp
                 balloon(state, notify, "Approve on the Mac", &format!("Click Allow on {mac_name}."));
             }
             Ok(Some(v)) if v["type"] == "denied" => {
-                balloon(state, notify, "ScreenBridge", &format!("{mac_name} didn't allow this PC. Choose Connect in the tray menu to ask again."));
+                balloon(state, notify, "ScreenBridge", &format!("{mac_name} didn't allow this PC. Start sharing again to ask again."));
                 return Outcome::Denied;
             }
             _ if asked.elapsed() > Duration::from_secs(120) => {

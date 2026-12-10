@@ -1,5 +1,6 @@
-//! Notification-area app. It keeps one lightweight link to the Mac in the background; the menu turns each display
-//! on or off. Double-click the icon: all displays on (or all off if any is on).
+//! Notification-area app. Nothing connects on its own: the user starts sharing this PC's screens, keyboard and mouse
+//! with a client (a Mac) from the main window or this menu, and stops it the same way. The menu also turns each
+//! display on or off while sharing. Double-click the icon: open the main window.
 
 use crate::session::{self, Command, LinkState, Macs, Shared, Status};
 use std::sync::mpsc::Sender;
@@ -16,12 +17,15 @@ const WM_TRAY: u32 = WM_APP + 1;
 const WM_STATUS: u32 = WM_APP + 2;
 const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 
+/// From the main window (settings.rs): start sharing with the Mac saved as `mac_name`, or stop.
+pub const WM_START: u32 = WM_APP + 4;
+pub const WM_STOP: u32 = WM_APP + 5;
+
 const ID_ALL: usize = 1;
 const ID_SETTINGS: usize = 2;
 const ID_AUTOSTART: usize = 3;
 const ID_QUIT: usize = 4;
 const ID_LINK: usize = 5;
-const ID_KVM: usize = 6;
 const ID_RESTART: usize = 7;
 const WM_RESTART: u32 = WM_APP + 3;
 const ID_UPDATE: usize = 8;
@@ -41,12 +45,7 @@ pub fn run() {
     unsafe {
         // One tray icon per settings folder: a second launch (e.g. autostart + manual) just exits, while a portable
         // copy with its own data folder can run next to an installed one.
-        let name = {
-            use std::hash::{Hash, Hasher};
-            let mut h = std::collections::hash_map::DefaultHasher::new(); // fixed keys: same value in every process
-            crate::config::dir().to_string_lossy().to_lowercase().hash(&mut h);
-            HSTRING::from(format!("Local\\ScreenBridgeTray-{:016x}", h.finish()))
-        };
+        let name = instance_name("ScreenBridgeTray");
         // After a restart the old process may still be exiting: wait for it a few seconds.
         let wait = std::env::args().any(|a| a == "--restart");
         let mut tries = 0;
@@ -69,7 +68,7 @@ pub fn run() {
         RegisterClassW(&wc);
         // A hidden top-level window, not message-only: only top-level windows receive the TaskbarCreated broadcast
         // that tells us Explorer restarted and the icon must be added again.
-        let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, w!("ScreenBridgeTray"), w!("ScreenBridge"), WS_POPUP, 0, 0, 0, 0, None, None, Some(inst.into()), None).unwrap();
+        let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, w!("ScreenBridgeTray"), w!("ScreenBridge Tray"), WS_POPUP, 0, 0, 0, 0, None, None, Some(inst.into()), None).unwrap();
         add_icon(hwnd);
         TRAY.store(hwnd.0 as isize, std::sync::atomic::Ordering::Relaxed);
 
@@ -90,6 +89,10 @@ pub fn run() {
             _ = PostMessageW(Some(HWND(h as _)), WM_STATUS, WPARAM(0), LPARAM(0));
         });
         crate::update::start(restart);
+        on_status(hwnd); // status.json from a previous run must not say "sharing"
+        if !std::env::args().any(|a| a == "--restart") {
+            open_window(); // started by hand: show the main window (an update restart stays in the tray)
+        }
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -98,6 +101,14 @@ pub fn run() {
         }
         let _ = Shell_NotifyIconW(NIM_DELETE, &icon_data(hwnd));
     }
+}
+
+/// A per-settings-folder name for a single-instance mutex.
+pub fn instance_name(prefix: &str) -> HSTRING {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new(); // fixed keys: same value in every process
+    crate::config::dir().to_string_lossy().to_lowercase().hash(&mut h);
+    HSTRING::from(format!("Local\\{prefix}-{:016x}", h.finish()))
 }
 
 fn icon_data(hwnd: HWND) -> NOTIFYICONDATAW {
@@ -125,7 +136,7 @@ unsafe fn add_icon(hwnd: HWND) {
 fn status_text(s: &LinkState) -> String {
     let on = s.displays.iter().filter(|d| d.on).count();
     match &s.status {
-        Status::Off => "Not connected to a Mac".into(),
+        Status::Off => "Not sharing".into(),
         Status::Searching => "Looking for the Mac…".into(),
         Status::WaitingForApproval(mac) => format!("Click Allow on {mac}"),
         Status::Linked(mac) if on == 0 => format!("Connected to {mac} · no displays on"),
@@ -141,6 +152,7 @@ unsafe fn on_status(hwnd: HWND) {
         let mut s = g.as_ref().unwrap().state.lock().unwrap();
         (status_text(&s), s.balloon.take())
     };
+    write_status(&text);
     let mut d = icon_data(hwnd);
     d.uFlags = NIF_TIP;
     copy(&mut d.szTip, &format!("ScreenBridge: {text}\nKVM: {}", crate::kvm::status_text()));
@@ -151,6 +163,32 @@ unsafe fn on_status(hwnd: HWND) {
         copy(&mut d.szInfo, &body);
     }
     unsafe { _ = Shell_NotifyIconW(NIM_MODIFY, &d) };
+}
+
+/// status.json, read by the main window: whether we are sharing and what the link and keyboard/mouse are doing.
+fn write_status(link: &str) {
+    let v = serde_json::json!({"sharing": sharing(&snapshot()), "link": link, "kvm": crate::kvm::status_text()});
+    let p = crate::config::dir().join("status.json");
+    let tmp = p.with_extension("tmp");
+    if std::fs::write(&tmp, v.to_string()).is_ok() {
+        let _ = std::fs::rename(tmp, p);
+    }
+}
+
+fn sharing(s: &LinkState) -> bool {
+    crate::kvm::is_enabled() || !matches!(s.status, Status::Off)
+}
+
+/// Screens and keyboard/mouse together, with the Mac saved as `mac_name` (a running link to another Mac is dropped).
+fn start_sharing() {
+    send(Command::Disconnect);
+    send(Command::Start);
+    crate::kvm::set_enabled(true);
+}
+
+fn stop_sharing() {
+    send(Command::Disconnect);
+    crate::kvm::set_enabled(false);
 }
 
 fn send(c: Command) {
@@ -165,16 +203,6 @@ fn snapshot() -> LinkState {
 
 fn linked(s: &LinkState) -> bool {
     matches!(s.status, Status::Linked(_))
-}
-
-/// Double-click: everything on, or everything off when anything is on. Not connected: connect.
-fn quick_toggle() {
-    let s = snapshot();
-    if linked(&s) {
-        send(Command::SetAll(!s.displays.iter().any(|d| d.on)));
-    } else {
-        send(Command::Connect);
-    }
 }
 
 /// Stops the link thread (closing viewers and telling the Mac) before the process goes away.
@@ -228,7 +256,9 @@ fn set_autostart(on: bool) {
     }
 }
 
-fn open_settings() {
+/// The main window (a second process; if it is already open it just comes to the front).
+fn open_window() {
+    unsafe { _ = AllowSetForegroundWindow(ASFW_ANY) }; // we have the user's click; let the window take the focus
     if let Ok(exe) = std::env::current_exe() {
         let _ = std::process::Command::new(exe).arg("--settings").spawn();
     }
@@ -253,18 +283,19 @@ unsafe fn show_menu(hwnd: HWND) {
                 let any_on = s.displays.iter().any(|d| d.on);
                 _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
                 _ = AppendMenuW(m, MF_STRING, ID_ALL, &HSTRING::from(if any_on { "Turn all displays off" } else { "Turn all displays on" }));
-                _ = SetMenuDefaultItem(m, ID_ALL as u32, 0); // bold: what a double-click does
             }
             _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
         }
-        let connected = !matches!(s.status, Status::Off);
-        _ = AppendMenuW(m, MF_STRING, ID_LINK, &HSTRING::from(if connected { "Disconnect from the Mac" } else { "Connect to the Mac" }));
+        let on = sharing(&s);
+        let mac = crate::config::Config::load().mac_name;
+        let start = if mac.is_empty() { "Start sharing with the Mac".to_string() } else { format!("Start sharing with {mac}") };
+        _ = AppendMenuW(m, MF_STRING, ID_LINK, &HSTRING::from(if on { "Stop sharing".to_string() } else { start }.replace('&', "&&")));
+        if on {
+            _ = AppendMenuW(m, MF_STRING | MF_GRAYED, 0, &HSTRING::from(format!("Keyboard & mouse: {}", crate::kvm::status_text())));
+        }
         _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
-        _ = AppendMenuW(m, MF_STRING | MF_GRAYED, 0, &HSTRING::from(format!("Keyboard & mouse: {}", crate::kvm::status_text())));
-        let kvm_on = crate::kvm::is_enabled();
-        _ = AppendMenuW(m, MF_STRING | if kvm_on { MF_CHECKED } else { MF_UNCHECKED }, ID_KVM, w!("Share keyboard && mouse with the Mac"));
-        _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
-        _ = AppendMenuW(m, MF_STRING, ID_SETTINGS, w!("Settings…"));
+        _ = AppendMenuW(m, MF_STRING, ID_SETTINGS, w!("Open ScreenBridge…"));
+        _ = SetMenuDefaultItem(m, ID_SETTINGS as u32, 0); // bold: what a double-click does
         _ = AppendMenuW(m, MF_STRING | if autostart() { MF_CHECKED } else { MF_UNCHECKED }, ID_AUTOSTART, w!("Start with Windows"));
         _ = AppendMenuW(m, MF_STRING, ID_RESTART, w!("Restart ScreenBridge (PC and Mac)"));
         _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
@@ -288,10 +319,10 @@ unsafe fn show_menu(hwnd: HWND) {
         match id {
             0 => {}
             ID_ALL => send(Command::SetAll(!s.displays.iter().any(|d| d.on))),
-            ID_SETTINGS => open_settings(),
+            ID_SETTINGS => open_window(),
             ID_AUTOSTART => set_autostart(!autostart()),
-            ID_LINK => send(if connected { Command::Disconnect } else { Command::Connect }),
-            ID_KVM => crate::kvm::set_enabled(!kvm_on),
+            ID_LINK if on => stop_sharing(),
+            ID_LINK => start_sharing(),
             ID_RESTART => {
                 if crate::kvm::restart_mac() {
                     std::thread::sleep(std::time::Duration::from_millis(200)); // let the line go out
@@ -325,10 +356,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         match msg {
             WM_TRAY => {
                 match lp.0 as u32 {
-                    WM_LBUTTONDBLCLK => quick_toggle(),
+                    WM_LBUTTONDBLCLK => open_window(),
                     WM_RBUTTONUP | WM_LBUTTONUP => show_menu(hwnd),
                     _ => {}
                 }
+                LRESULT(0)
+            }
+            WM_START => {
+                start_sharing();
+                LRESULT(0)
+            }
+            WM_STOP => {
+                stop_sharing();
                 LRESULT(0)
             }
             WM_RESTART => {
