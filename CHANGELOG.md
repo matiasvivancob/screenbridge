@@ -12,6 +12,8 @@
 - Linux (KDE/Wayland, Steam Deck): viewer for the Mac's displays, keyboard and mouse driven from the Mac
   (⌃⌥⌘K) or the PC (Ctrl+Shift+Alt+End), and an extra Deck monitor shown full screen on the Mac at the Mac's resolution.
 - Diagnostics: mouse bench on both ends (docs/MOUSE.md).
+- Video loss recovery: FEC parity rebuilds a lost packet without a keyframe; optional long-term references (Mac pref
+  `enc.ltr`) answer a loss with a small refresh frame (docs/PROTOCOL.md "Loss recovery").
 
 ## 0.2.0 (2026-10-11)
 

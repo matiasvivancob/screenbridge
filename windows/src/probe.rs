@@ -53,6 +53,9 @@ struct Counts {
     cursor_skipped: u32,
     replies: u32,
     bytes: u64,
+    recovered: u32,
+    refreshes: u32,
+    refresh_requests: u32,
 }
 
 pub struct Probe {
@@ -137,6 +140,21 @@ impl Probe {
         self.n.key_requests += 1;
     }
 
+    /// Chunks rebuilt from FEC parity (docs/PROTOCOL.md "Loss recovery").
+    pub fn recovered(&mut self, n: u32) {
+        self.n.recovered += n;
+    }
+
+    /// An LTR refresh frame ended a wait after a loss (instead of a keyframe).
+    pub fn refresh(&mut self) {
+        self.n.refreshes += 1;
+    }
+
+    /// An `R` (LTR refresh) request was sent; `key_request` counts `K`.
+    pub fn refresh_request(&mut self) {
+        self.n.refresh_requests += 1;
+    }
+
     pub fn stall(&mut self) {
         self.n.stalls += 1;
     }
@@ -210,7 +228,8 @@ impl Probe {
 
     pub const HEADER: &'static str = "video,display,unix_ms,secs,started,received,decoded,presented,dropped,keyframes,key_requests,stalls,cursor_presents,cursor_skipped,probe_replies,mbps,\
 rx_p50,rx_p95,rx_max,dec_p50,dec_p95,dec_max,pres_p50,pres_p95,pres_max,total_p50,total_p95,total_max,\
-arrival_p50,arrival_p95,arrival_max,cadence_p50,cadence_p95,cadence_max,scan_p50,scan_p95,scan_max,mode";
+arrival_p50,arrival_p95,arrival_max,cadence_p50,cadence_p95,cadence_max,scan_p50,scan_p95,scan_max,mode,\
+fec_recovered,ltr_refreshes,ltr_requests";
 
     /// Ends a statistics period: the bench.csv line (when bench is on) and fresh counters. Times are in ms.
     /// `mode` is a platform note (Windows: DXGI composition mode), empty if unknown.
@@ -245,6 +264,7 @@ arrival_p50,arrival_p95,arrival_max,cadence_p50,cadence_p95,cadence_max,scan_p50
         let mut scan: Vec<i64> = s.scan.iter().map(|&v| v as i64).collect();
         let [a, b, c] = pct(&mut scan);
         line += &format!(",{a},{b},{c},{}", mode.replace(',', ";"));
+        line += &format!(",{},{},{}", n.recovered, n.refreshes, n.refresh_requests);
         Some(line)
     }
 }
@@ -336,6 +356,10 @@ mod tests {
         p.first(10, ms(1000)); // after an idle gap: not an arrival sample
         p.dropped();
         p.scan(-500);
+        p.recovered(3);
+        p.refresh();
+        p.refresh_request();
+        p.refresh_request();
         let line = p.second("Display 1, left", "1").unwrap();
         let f: Vec<&str> = line.split(',').collect();
         assert_eq!(f.len(), Probe::HEADER.split(',').count());
@@ -347,6 +371,7 @@ mod tests {
         assert_eq!(&f[28..31], ["16.00", "16.00", "16.00"]); // arrival
         assert_eq!(&f[34..37], ["-0.50", "-0.50", "-0.50"]); // scan
         assert_eq!(f[37], "1");
+        assert_eq!(&f[38..41], ["3", "1", "2"]); // fec_recovered, ltr_refreshes, ltr_requests
         assert_eq!(p.second("x", ""), None, "nothing new");
     }
 }

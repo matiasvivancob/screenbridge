@@ -73,7 +73,7 @@ receivers ignore datagrams larger than 1509 bytes, and frames of more than 8192 
 | 0–3 | frame id, u32 big-endian, +1 per frame |
 | 4–5 | chunk index, u16 BE |
 | 6–7 | chunk count, u16 BE (**0 = side-channel packet**, see "Side-channel packets" below) |
-| 8 | flags: bit0 keyframe; bits 1–3 codec: 0 H.264, 1 HEVC, 2 AV1, 3 VP9 |
+| 8 | flags: bit0 keyframe; bits 1–3 codec: 0 H.264, 1 HEVC, 2 AV1, 3 VP9; bit4 LTR frame (acknowledge it), bit5 LTR refresh (see "Loss recovery"; only sent to viewers that announced `X` bit 1, older receivers ignore bits 4–7) |
 
 The payload is a chunk of one encoded frame: an Annex-B access unit for H.264/HEVC (keyframes carry SPS/PPS, plus VPS
 for HEVC), one temporal unit of low-overhead OBUs for AV1, one frame (or superframe) for VP9. See [CODECS.md](CODECS.md).
@@ -86,6 +86,9 @@ because UDP has no acknowledgement):
 | Message | Meaning |
 |---|---|
 | `K` | send a keyframe (decoder lost sync or the user chose Refresh). Repeated after 200 ms, 400 ms, then every 800 ms while none arrives; never while a keyframe is still arriving |
+| `R<frame_id>` | lost something, but the decoder holds acknowledged long-term references: send an LTR refresh (Mac without LTR on that display: a keyframe). Same timing as `K`; the first two requests after a loss are `R`, then `K` |
+| `A<frame_id>` | the decoder took frame `frame_id`, which had flags bit4 (LTR frame) |
+| `X<bits>` | what this viewer supports, repeated with the settings: bit0 FEC parity (kind `0x04`), bit1 LTR acks and refresh. PC and Linux send `X3` |
 | `T<frame_id> <t_capture_us> <t_encoded_us> <rx_us> <dec_us> <pres_us>` | latency probe reply, below |
 | `B<mbps>` | bitrate, 1–200 |
 | `C264` / `C265` / `CAV1` / `CVP9` | codec |
@@ -115,6 +118,7 @@ A packet whose chunk count is 0 carries no video. The first payload byte is the 
 | `0x01` status text | UTF-8, e.g. `Mac encode 1.8 ms (max 12.0)`; the viewer shows it in its title |
 | `0x02` cursor state | 9 bytes, see below |
 | `0x03` latency probe | 16 bytes: `t_capture_us` u64 BE, `t_encoded_us` u64 BE |
+| `0x04` FEC parity | see "Loss recovery" |
 
 Receivers ignore unknown kinds.
 
@@ -145,15 +149,60 @@ On the Mac (`now` = arrival of the reply):
 Once a second per display, while frames flow, the Mac log gets:
 
 ```
-latency display 1: 59.8 fps 412 KB/s (3.3 Mbit/s) key 0 refine 0 same 0 drop 0 | cap 60 0.2/0.4/0.9 | enc 60 7.1/8.0/9.8 | net 58 0.8/1.1/2.0 | back 58 1.6/2.2/4.0 | rx 58 0.9/3.0/8.1 | dec 58 0.3/0.4/0.6 | pres 58 0.1/0.2/0.4 | e2e 58 9.5/12.0/18.3 | area% 60 1.2/30.0/100.0 (n p50/p95/max ms)
+latency display 1: 59.8 fps 412 KB/s (3.3 Mbit/s) key 0 refine 0 same 0 drop 0 ltr 0 req K0/R0 fec 4.8% | cap 60 0.2/0.4/0.9 | enc 60 7.1/8.0/9.8 | net 58 0.8/1.1/2.0 | back 58 1.6/2.2/4.0 | rx 58 0.9/3.0/8.1 | dec 58 0.3/0.4/0.6 | pres 58 0.1/0.2/0.4 | e2e 58 9.5/12.0/18.3 | area% 60 1.2/30.0/100.0 (n p50/p95/max ms)
 ```
 
 `key`/`refine`: keyframes and still-picture refinements sent; `same`: captured frames that macOS reported as unchanged;
-`drop`: datagrams the Mac gave up on (adapter queue full). Each timing is count, p50/p95/max in ms: `cap` compositor
+`drop`: datagrams the Mac gave up on (adapter queue full); `ltr`: LTR refresh frames sent (instead of keyframes);
+`req K/R`: keyframe and refresh requests from the viewer; `fec`: parity share of the bytes sent. Each timing is count, p50/p95/max in ms: `cap` compositor
 frame time → capture callback, `enc` capture callback → encoder output, `net`/`back` as above, `rx` first → last chunk
 on the PC (≈ frame size ÷ link speed: about 8 ms per 100 KB on 100 Mbit/s), `dec` = `dec_us − rx_us`,
 `pres` = `pres_us − dec_us`, `e2e` end to end. `area%` is the changed part of the screen per captured frame (from
 ScreenCaptureKit's dirty rectangles, not a time). With an older PC only the Mac-side columns appear.
+
+## Loss recovery
+
+Without it, one lost chunk loses the frame, the viewer needs a keyframe (`K`), and a 200–400 KB keyframe takes
+16–32 ms on the Mac's 100 Mbit/s link. Two optional layers, each turned on by the viewer's `X<bits>`; a Mac that never
+hears `X` (an old viewer) sends neither, and an old Mac ignores `X`, `A` and `R`.
+
+**FEC parity (`X` bit0; Mac pref `net.fec`, default 20 = one parity per 20 chunks, 0 = off).** A frame of `count`
+chunks gets `groups = clamp(ceil(count / net.fec), 1, count)` parity packets. Chunk `i` belongs to group `i % groups`
+(interleaved, so a burst of up to `groups` consecutive lost chunks is still one per group). Parity of a group = XOR of
+its chunks, each zero-padded to the group's longest member (a full chunk, unless the group's only member is the
+frame's last chunk). The Mac sends them after the frame's last chunk, before the `0x03` probe, as side-channel packets
+(header: the frame's id, chunk index 0, chunk count 0, flags 0) with this payload (integers big-endian):
+
+| Bytes | Field |
+|---|---|
+| 0 | kind `0x04` |
+| 1 | the frame's header flags (so a frame whose only chunk was lost can still be rebuilt) |
+| 2–3 | `count`, chunks in the frame |
+| 4–5 | `groups` |
+| 6–7 | this packet's group |
+| 8–9 | chunk size (every chunk but the last) |
+| 10–13 | frame size in bytes |
+| 14… | parity |
+
+The viewer rebuilds a group's chunk when exactly one is missing and its parity is there (in any arrival order).
+Overhead: about 1/`net.fec` of the bytes plus one packet per small frame. It costs no round trip; two losses in one
+group still end in `R`/`K`. Reference code: `windows/src/loss.rs` (`encode`, `Parity::recover`), Swift `FECEncoder`
+in `mac/Sources/Display/Screen.swift`, independent check `tools/fec/vector.py`. Shared test vector: frame byte
+`i = (i*31+7) & 0xff`, 5000 bytes, chunk 1400, `net.fec` 2, flags `0x03` → 2 packets of 1414 bytes, headers
+`04 03 0004 0002 0000 0578 00001388` and `…0001…`, FNV-1a 32 of each whole payload `0xd7309f94`, `0x7e511493`. The Mac
+checks it once at the first `X` (log `video: FEC self-test passed`) and sends no parity if its own code disagrees.
+
+**Long-term references (`X` bit1; Mac pref `enc.ltr`, default off).** VideoToolbox's LTR exists only in Apple's
+low-latency encoder (WWDC21 session 10158), so `enc.ltr` also turns on low-latency rate control for that display.
+The encoder marks some frames as long-term references (`kVTSampleAttachmentKey_RequireLTRAcknowledgementToken`); the Mac
+sets flags bit4 on them. The viewer sends `A<id>` for each such frame it decoded; the Mac hands that frame's token to the
+encoder (`kVTEncodeFrameOptionKey_AcknowledgedLTRTokens`) with the next frame. After a loss a viewer whose decoder holds
+an acknowledged frame (none after a decoder error, a new decoder or a keyframe until the next `A`) sends `R<id>`; the
+Mac encodes the next frame (or re-encodes the last picture) with `kVTEncodeFrameOptionKey_ForceLTRRefresh`: a P-frame
+that references only acknowledged pictures, sent with flags bit5. If the encoder has nothing acknowledged it makes a
+keyframe instead. A viewer waiting after a loss decodes a bit5 frame as if it were a keyframe (without flushing the
+decoder: the frames in between were never given to it), unless the user asked for a refresh (always `K`). After two
+`R` without a refresh frame it falls back to `K`.
 
 ## Cursor overlay (optional, chosen per viewer)
 

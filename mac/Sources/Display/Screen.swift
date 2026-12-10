@@ -1,7 +1,8 @@
 // One virtual display: creates it, captures it, encodes it and streams it to the PC over UDP.
 // Wire format: docs/PROTOCOL.md. Packet:
 // [frame_id u32 BE][chunk_idx u16 BE][chunk_count u16 BE][flags u8: bit0=keyframe bits1-3=codec][payload]
-// chunk_count 0 = typed side-channel packet (status text, cursor state, latency probe).
+// chunk_count 0 = typed side-channel packet (status text, cursor state, latency probe, FEC parity).
+// flags bit4 = LTR frame (viewer acknowledges `A<id>`), bit5 = LTR refresh (decodable after a loss).
 // The viewer sends control messages back on the same socket (see Screen.handle).
 
 import CoreMedia
@@ -245,6 +246,57 @@ struct EncoderSettings: Equatable {
     var speed = false // PrioritizeEncodingSpeedOverQuality
     var mbps = 30
     var lowLatencyRC = true // Apple's low-latency rate control
+    var ltr = false // long-term references: pref `enc.ltr` and a viewer that acknowledges frames (`X` bit 1)
+}
+
+/// XOR parity for one frame (docs/PROTOCOL.md "Loss recovery"; reference: windows/src/loss.rs `encode`).
+/// Chunk i goes into group i % groups; one parity packet per group, sent after the frame's chunks, lets the viewer
+/// rebuild one lost chunk per group without asking for anything.
+struct FECEncoder {
+    let count: Int, groups: Int, total: Int, chunk: Int
+    private var acc: [[UInt8]]
+
+    init(total: Int, chunk: Int, perGroup: Int) {
+        count = (total + chunk - 1) / chunk
+        groups = min(max(1, (count + perGroup - 1) / perGroup), max(count, 1))
+        self.total = total
+        self.chunk = chunk
+        let lastLen = total - (count - 1) * chunk
+        // A group's parity is as long as its longest member: a full chunk unless its only member is the last chunk.
+        let n = count, c = chunk
+        acc = (0..<groups).map { g in [UInt8](repeating: 0, count: g + 1 < n ? c : lastLen) }
+    }
+
+    /// XORs chunk `index` (`n` bytes at `src`) into its group.
+    mutating func add(_ index: Int, _ src: UnsafeRawPointer, _ n: Int) {
+        acc[index % groups].withUnsafeMutableBytes { dst in
+            let d = dst.bindMemory(to: UInt8.self)
+            let s = src.assumingMemoryBound(to: UInt8.self)
+            for i in 0..<min(n, d.count) { d[i] ^= s[i] }
+        }
+    }
+
+    /// Side-channel payloads (kind 0x04 first), one per group.
+    func packets(flags: UInt8) -> [[UInt8]] {
+        func be16(_ v: Int) -> [UInt8] { [UInt8((v >> 8) & 0xff), UInt8(v & 0xff)] }
+        let head: [UInt8] = [0x04, flags] + be16(count) + be16(groups)
+        let tail: [UInt8] = be16(chunk) + be16(total >> 16) + be16(total & 0xffff)
+        return (0..<groups).map { g in head + be16(g) + tail + acc[g] }
+    }
+
+    /// The shared test vector (windows/src/loss.rs `test_vector`, tools/fec/vector.py). Run once before parity is
+    /// first sent; parity stays off if this Swift code disagrees with the viewers.
+    static let selfTestPassed: Bool = {
+        let frame = (0..<5000).map { UInt8(truncatingIfNeeded: $0 * 31 + 7) }
+        var e = FECEncoder(total: frame.count, chunk: 1400, perGroup: 2)
+        frame.withUnsafeBytes { b in
+            for c in 0..<e.count { e.add(c, b.baseAddress! + c * 1400, min(1400, frame.count - c * 1400)) }
+        }
+        let fnv = e.packets(flags: 0x03).map { p in p.reduce(UInt32(2166136261)) { ($0 ^ UInt32($1)) &* 16777619 } }
+        let ok = fnv == [0xd730_9f94, 0x7e51_1493]
+        log(ok ? "video: FEC self-test passed" : "video: FEC self-test FAILED (\(fnv)), parity stays off")
+        return ok
+    }()
 }
 
 /// Per-display numbers behind the once-a-second `latency display N` log line (docs/PROTOCOL.md, "Latency probe").
@@ -253,6 +305,7 @@ final class LatencyStats {
     private let lock = NSLock()
     private var since = nowUs()
     private var frames = 0, keys = 0, refines = 0, same = 0, bytes = 0
+    private var refreshes = 0, keyRequests = 0, refreshRequests = 0, parityBytes = 0
     private var cap: [Double] = [], area: [Double] = [], enc: [Double] = []
     private var net: [Double] = [], back: [Double] = [], rx: [Double] = [], dec: [Double] = [], pres: [Double] = [], e2e: [Double] = []
 
@@ -265,15 +318,23 @@ final class LatencyStats {
         }
     }
 
-    /// An encoded frame went out: `bytes` on the wire (headers included), encode = capture callback -> encoder output.
-    func sent(bytes n: Int, key: Bool, refine: Bool, encodeMs: Double) {
+    /// An encoded frame went out: `bytes` on the wire (headers included; `parity` of them FEC), encode = capture
+    /// callback -> encoder output. `refresh`: an LTR refresh (a P-frame sent instead of a keyframe after a loss).
+    func sent(bytes n: Int, parity: Int, key: Bool, refresh: Bool, refine: Bool, encodeMs: Double) {
         lock.withLock {
             frames += 1
             bytes += n
+            parityBytes += parity
             if key { keys += 1 }
+            if refresh { refreshes += 1 }
             if refine { refines += 1 }
             enc.append(encodeMs)
         }
+    }
+
+    /// The viewer lost something and asked for a keyframe (`K`) or an LTR refresh (`R`).
+    func requested(key: Bool) {
+        lock.withLock { if key { keyRequests += 1 } else { refreshRequests += 1 } }
     }
 
     /// A `T` reply from the viewer, all in ms. `backMs` = both network legs (and the two sockets' wake-ups).
@@ -304,15 +365,17 @@ final class LatencyStats {
         }
         let encP50 = enc.sorted()[enc.count / 2], encMax = enc.max() ?? 0
         let e2eP50 = e2e.isEmpty ? nil : e2e.sorted()[e2e.count / 2]
-        var line = String(format: "latency display %d: %.1f fps %.0f KB/s (%.1f Mbit/s) key %d refine %d same %d drop %d",
+        var line = String(format: "latency display %d: %.1f fps %.0f KB/s (%.1f Mbit/s) key %d refine %d same %d drop %d ltr %d req K%d/R%d fec %.1f%%",
                           display + 1, Double(frames) / secs, Double(bytes) / secs / 1000, Double(bytes) * 8 / secs / 1e6,
-                          keys, refines, same, drops())
+                          keys, refines, same, drops(), refreshes, keyRequests, refreshRequests,
+                          bytes > 0 ? Double(parityBytes) / Double(bytes) * 100 : 0)
         line += f("cap", &cap) + f("enc", &enc) + f("net", &net) + f("back", &back) + f("rx", &rx)
         line += f("dec", &dec) + f("pres", &pres) + f("e2e", &e2e) + f("area%", &area)
         line += " (n p50/p95/max ms)"
         var title = String(format: "Mac encode %.1f ms (max %.1f)", encP50, encMax)
         if let e2eP50 { title += String(format: " · capture to screen %.1f ms", e2eP50) }
         frames = 0; keys = 0; refines = 0; same = 0; bytes = 0
+        refreshes = 0; keyRequests = 0; refreshRequests = 0; parityBytes = 0
         since = now
         lock.unlock()
         return (line, title)
@@ -344,6 +407,8 @@ final class Screen: NSObject, SCStreamOutput, SCStreamDelegate {
     var enc = EncoderSettings()
     var last: CVPixelBuffer?
     var forceKey = true
+    var forceRefresh = false // on q: next frame is an LTR refresh (the viewer asked `R`)
+    var ltrOn = false // on q: this session encodes long-term references
     var hidden = false // on q: the PC viewer is minimized, so capture idles and nothing is encoded
     var lastForced: UInt64 = 0
     var pts: CMTimeValue = 0
@@ -359,6 +424,16 @@ final class Screen: NSObject, SCStreamOutput, SCStreamDelegate {
     private var lastCapture: UInt64 = 0 // on q
     private var refinesLeft = 0 // on q
     let stats = LatencyStats()
+    /// Pref `enc.ltr` (default off): long-term references, so a lost packet costs a small refresh frame instead of a
+    /// keyframe (docs/PROTOCOL.md "Loss recovery"). Needs Apple's low-latency encoder, which it turns on.
+    static let ltrPref = UserDefaults.standard.object(forKey: "enc.ltr") as? Bool ?? false
+    /// Pref `net.fec`: one parity packet per this many chunks (0 = no FEC), for viewers that announce `X` bit 0.
+    static let fecPref = max(0, min(1000, UserDefaults.standard.object(forKey: "net.fec") as? Int ?? 20))
+    // Guarded by lossLock (back-channel reader, encoder output thread, q):
+    private let lossLock = NSLock()
+    private var fecPerGroup = 0 // 0 = the viewer did not ask for parity
+    private var ltrTokens: [UInt32: NSNumber] = [:] // frame id -> the encoder's LTR token, until acknowledged
+    private var ltrAcked: [NSNumber] = [] // acknowledged tokens not yet handed to the encoder
     // Only touched under sendLock:
     var frameID = UInt32.random(in: .min ... .max)
     var sendBuf = [UInt8](repeating: 0, count: HDR + CHUNK)
@@ -425,6 +500,9 @@ final class Screen: NSObject, SCStreamOutput, SCStreamDelegate {
     func makeSession() -> Bool {
         // Pref `enc.llrc` (bool) overrides the viewer's "L" message. Off = ~7 ms encode instead of ~9.5 ms (measured 2026-11-15).
         if let o = UserDefaults.standard.object(forKey: "enc.llrc") as? Bool { enc.lowLatencyRC = o }
+        // Pref `enc.speed` (bool, default true) overrides the viewer's "S". Measured 2026-12-10 (tools/vtbench, M1 Pro):
+        // speed priority cuts HEVC encode p50 ~3.5 ms and p95 4-10 ms for ~50% more bytes; it is refused with LLRC on.
+        enc.speed = UserDefaults.standard.object(forKey: "enc.speed") as? Bool ?? true
         if let s = session { VTCompressionSessionInvalidate(s) }
         session = nil
         // Destroyed on its own queue so an encode in flight finishes first (softQ never waits on q).
@@ -451,8 +529,15 @@ final class Screen: NSObject, SCStreamOutput, SCStreamDelegate {
                 return true
             }
         }
+        lossLock.withLock {
+            ltrTokens.removeAll()
+            ltrAcked.removeAll()
+        }
+        ltrOn = false
+        forceRefresh = false
         var spec: [String: Any] = [kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder as String: true]
-        if enc.lowLatencyRC { spec[kVTVideoEncoderSpecification_EnableLowLatencyRateControl as String] = true }
+        // Long-term references exist only in Apple's low-latency encoder (WWDC21 10158), so enc.ltr turns it on.
+        if enc.lowLatencyRC || enc.ltr { spec[kVTVideoEncoderSpecification_EnableLowLatencyRateControl as String] = true }
         func create() -> OSStatus {
             VTCompressionSessionCreate(
                 allocator: nil, width: Int32(w), height: Int32(h),
@@ -461,7 +546,7 @@ final class Screen: NSObject, SCStreamOutput, SCStreamDelegate {
                 outputCallback: nil, refcon: nil, compressionSessionOut: &session)
         }
         var st = create()
-        if st != noErr && enc.lowLatencyRC {
+        if st != noErr && spec[kVTVideoEncoderSpecification_EnableLowLatencyRateControl as String] != nil {
             log("display \(index + 1): low-latency rate control unavailable (\(st)), using normal rate control")
             spec.removeValue(forKey: kVTVideoEncoderSpecification_EnableLowLatencyRateControl as String)
             st = create()
@@ -486,6 +571,11 @@ final class Screen: NSObject, SCStreamOutput, SCStreamDelegate {
             let r = VTSessionSetProperty(s, key: k, value: v)
             if r != noErr { log("display \(index + 1): \(k) rejected (\(r))") }
         }
+        if enc.ltr && spec[kVTVideoEncoderSpecification_EnableLowLatencyRateControl as String] != nil {
+            let r = VTSessionSetProperty(s, key: kVTCompressionPropertyKey_EnableLTR, value: kCFBooleanTrue)
+            ltrOn = r == noErr
+            log("display \(index + 1): long-term references \(ltrOn ? "on" : "rejected (\(r))")")
+        }
         let prep = VTCompressionSessionPrepareToEncodeFrames(s)
         if prep != noErr { log("display \(index + 1): encoder prepare failed (\(prep))") }
         forceKey = true
@@ -495,9 +585,22 @@ final class Screen: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     /// Control messages from the viewer: "K", "B<mbps>", "C264"/"C265"/"CAV1"/"CVP9", "F60"/"F120", "S0"/"S1", "L0"/"L1", "P0"/"P1".
+    /// Loss recovery (docs/PROTOCOL.md): "X<bits>" what the viewer supports, "A<id>" it decoded LTR frame id,
+    /// "R<id>" it lost something and holds acknowledged references (answered with an LTR refresh, else a keyframe).
     func handle(_ m: String) {
-        if m == "K" { return requestKey() }
+        if m == "K" {
+            stats.requested(key: true)
+            return requestKey()
+        }
         if m.first == "T" { return probeReply(m) }
+        if m.first == "A" {
+            if let id = UInt32(m.dropFirst()) { lossLock.withLock { if let t = ltrTokens.removeValue(forKey: id) { ltrAcked.append(t) } } }
+            return
+        }
+        if m.first == "R" {
+            stats.requested(key: false)
+            return requestRefresh()
+        }
         q.async {
             var e = self.enc
             let v = Int(m.dropFirst())
@@ -511,9 +614,18 @@ final class Screen: NSObject, SCStreamOutput, SCStreamDelegate {
                 default: e.codec = .h264
                 }
             case "F": if let v, v == 60 || v == 120 { e.fps = v }
-            case "S": e.speed = m == "S1"
+            case "S": e.speed = UserDefaults.standard.object(forKey: "enc.speed") as? Bool ?? true
             // Pref `enc.llrc` wins over the viewer (which repeats "L" every 2 s), as in makeSession().
             case "L": e.lowLatencyRC = UserDefaults.standard.object(forKey: "enc.llrc") as? Bool ?? (m == "L1")
+            case "X":
+                guard let v else { return }
+                let fec = v & 1 != 0 && Self.fecPref > 0 && FECEncoder.selfTestPassed ? Self.fecPref : 0
+                let changed = self.lossLock.withLock { () -> Bool in
+                    defer { self.fecPerGroup = fec }
+                    return self.fecPerGroup != fec
+                }
+                if changed { log("display \(self.index + 1): FEC \(fec > 0 ? "1 parity per \(fec) chunks" : "off")") }
+                e.ltr = v & 2 != 0 && Self.ltrPref && !e.codec.isSoftware
             case "V":
                 guard m == "V0" || m == "V1", self.hidden != (m == "V0") else { return }
                 self.hidden = m == "V0"
@@ -545,7 +657,7 @@ final class Screen: NSObject, SCStreamOutput, SCStreamDelegate {
                 self.applyFrameInterval()
             }
             let sameEncoder = (e.codec, e.fps, e.speed) == (old.codec, old.fps, old.speed)
-                && (e.codec.isSoftware || e.lowLatencyRC == old.lowLatencyRC)  // LLRC is VideoToolbox-only
+                && (e.codec.isSoftware || (e.lowLatencyRC, e.ltr) == (old.lowLatencyRC, old.ltr))  // LLRC/LTR are VideoToolbox-only
             if sameEncoder, let s = self.session {
                 VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: e.mbps * 1_000_000))
                 log("display \(self.index + 1): bitrate \(e.mbps) Mbps")
@@ -755,11 +867,26 @@ final class Screen: NSObject, SCStreamOutput, SCStreamDelegate {
     func encode(_ pb: CVPixelBuffer, captured: UInt64, refine: Bool = false) {
         if enc.codec.isSoftware { return encodeSoft(pb, captured: captured, refine: refine) }
         guard let s = session else { return }
-        var props: CFDictionary?
+        var opts: [String: Any] = [:]
+        var refresh = false
         if forceKey {
-            props = [kVTEncodeFrameOptionKey_ForceKeyFrame as String: true] as CFDictionary
+            opts[kVTEncodeFrameOptionKey_ForceKeyFrame as String] = true
             forceKey = false
+            forceRefresh = false
+        } else if forceRefresh {
+            // A P-frame that references only acknowledged LTR frames (the encoder makes a keyframe if it has none).
+            opts[kVTEncodeFrameOptionKey_ForceLTRRefresh as String] = true
+            forceRefresh = false
+            refresh = true
         }
+        if ltrOn {
+            let acked: [NSNumber] = lossLock.withLock {
+                defer { ltrAcked.removeAll() }
+                return ltrAcked
+            }
+            if !acked.isEmpty { opts[kVTEncodeFrameOptionKey_AcknowledgedLTRTokens as String] = acked }
+        }
+        let props: CFDictionary? = opts.isEmpty ? nil : opts as CFDictionary
         let codec = enc.codec // frames still in flight after a codec switch keep their own label
         // Evenly spaced timestamps, not capture times: measured on M1 Pro, wall-clock PTS makes the
         // low-latency encoder hold most frames ~12 ms (median 11.6 ms vs 1.7 ms).
@@ -769,7 +896,7 @@ final class Screen: NSObject, SCStreamOutput, SCStreamDelegate {
             duration: .invalid, frameProperties: props, infoFlagsOut: nil
         ) { [weak self] status, _, sb in
             guard status == noErr, let sb, let self else { return }
-            self.shipVT(sb, codec: codec, captured: captured, encoded: nowUs(), refine: refine)
+            self.shipVT(sb, codec: codec, captured: captured, encoded: nowUs(), refine: refine, refresh: refresh)
         }
         // A session that keeps refusing frames is a dead display: say so instead of streaming nothing forever.
         if r == noErr {
@@ -789,6 +916,19 @@ final class Screen: NSObject, SCStreamOutput, SCStreamDelegate {
             self.lastForced = now
             self.forceKey = true
             // A static screen produces no new frames, so re-encode the last one to carry the keyframe.
+            if let pb = self.last { self.encode(pb, captured: nowUs()) }
+        }
+    }
+
+    /// The viewer lost a frame but still holds acknowledged long-term references (`R`): send an LTR refresh, a
+    /// P-frame a fraction of a keyframe's size. Without LTR on this session, a keyframe.
+    func requestRefresh() {
+        q.async {
+            guard self.ltrOn, self.session != nil, !self.enc.codec.isSoftware else { return self.requestKey() }
+            let now = DispatchTime.now().uptimeNanoseconds
+            guard now - self.lastForced > 100_000_000 else { return }
+            self.lastForced = now
+            self.forceRefresh = true
             if let pb = self.last { self.encode(pb, captured: nowUs()) }
         }
     }
@@ -838,9 +978,11 @@ final class Screen: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     /// Hardware (VideoToolbox) output -> Annex-B bytes -> sendFrame. Runs on VideoToolbox's output thread.
-    func shipVT(_ sb: CMSampleBuffer, codec: VideoCodec, captured: UInt64, encoded: UInt64, refine: Bool) {
+    func shipVT(_ sb: CMSampleBuffer, codec: VideoCodec, captured: UInt64, encoded: UInt64, refine: Bool, refresh: Bool) {
         let att = (CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: false) as? [[String: Any]])?.first
         let key = !((att?[kCMSampleAttachmentKey_NotSync as String] as? Bool) ?? false)
+        // Set on frames the encoder keeps as long-term references while LTR is on; the viewer acknowledges them.
+        let token = att?[kVTSampleAttachmentKey_RequireLTRAcknowledgementToken as String] as? NSNumber
         let sc: [UInt8] = [0, 0, 0, 1]
         guard let bb = sb.dataBuffer else { return }
         let len = CMBlockBufferGetDataLength(bb)
@@ -871,17 +1013,34 @@ final class Screen: NSObject, SCStreamOutput, SCStreamDelegate {
             i += 4 + n
         }
         if i < out.count { out.removeSubrange(i...) } // 1-3 stray bytes
-        sendFrame(out, key: key, codec: codec, captured: captured, encoded: encoded, refine: refine)
+        sendFrame(out, key: key, codec: codec, captured: captured, encoded: encoded, refine: refine,
+                  ltrToken: token, ltrRefresh: refresh && !key)
     }
 
-    /// Packetizes one encoded frame (any codec) and sends it, then its latency probe (side-channel kind 0x03).
+    /// Packetizes one encoded frame (any codec) and sends it, then its FEC parity (kind 0x04, if the viewer asked)
+    /// and its latency probe (kind 0x03).
     /// `captured`/`encoded`: nowUs() when capture delivered the picture and when the encoder handed back this frame.
-    func sendFrame(_ out: [UInt8], key: Bool, codec: VideoCodec, captured: UInt64, encoded: UInt64, refine: Bool) {
+    /// `ltrToken`: the encoder wants this frame acknowledged; `ltrRefresh`: an LTR refresh (flags bits 4 and 5).
+    func sendFrame(_ out: [UInt8], key: Bool, codec: VideoCodec, captured: UInt64, encoded: UInt64, refine: Bool,
+                   ltrToken: NSNumber? = nil, ltrRefresh: Bool = false) {
         sendLock.lock()
         defer { sendLock.unlock() }
         let count = (out.count + CHUNK - 1) / CHUNK
         guard count > 0, count <= 65535 else { return }
-        let flags = UInt8((key ? 1 : 0) | (codec.rawValue << 1))
+        var flags = UInt8((key ? 1 : 0) | (codec.rawValue << 1))
+        if ltrRefresh { flags |= 0x20 }
+        let perGroup: Int = lossLock.withLock {
+            if let ltrToken {
+                ltrTokens[frameID] = ltrToken
+                if ltrTokens.count > 600 { // never acknowledged (lost, or not decoded): forget the old ones
+                    let id = frameID
+                    ltrTokens = ltrTokens.filter { id &- $0.key < 300 }
+                }
+            }
+            return fecPerGroup
+        }
+        if ltrToken != nil { flags |= 0x10 }
+        var fec: FECEncoder? = perGroup > 0 ? FECEncoder(total: out.count, chunk: CHUNK, perGroup: perGroup) : nil
         sendBuf[0] = UInt8((frameID >> 24) & 0xff)
         sendBuf[1] = UInt8((frameID >> 16) & 0xff)
         sendBuf[2] = UInt8((frameID >> 8) & 0xff)
@@ -894,13 +1053,23 @@ final class Screen: NSObject, SCStreamOutput, SCStreamDelegate {
             sendBuf[5] = UInt8(c & 0xff)
             let start = c * CHUNK
             let n = min(CHUNK, out.count - start)
-            _ = out.withUnsafeBytes { src in
-                sendBuf.withUnsafeMutableBytes { dst in
+            out.withUnsafeBytes { src in
+                _ = sendBuf.withUnsafeMutableBytes { dst in
                     memcpy(dst.baseAddress! + HDR, src.baseAddress! + start, n)
                 }
+                fec?.add(c, src.baseAddress! + start, n)
             }
             sendBuf.withUnsafeBytes { buf in
                 if let base = buf.baseAddress { link.send(base, count: HDR + n) }
+            }
+        }
+        // FEC parity: [frame id][0][0][0] then the kind-0x04 payload, one per group, right after the last chunk.
+        var parityBytes = 0
+        if let fec {
+            for p in fec.packets(flags: flags) {
+                let pkt = Array(sendBuf[0..<4]) + [0, 0, 0, 0, 0] + p
+                link.send(pkt)
+                parityBytes += pkt.count
             }
         }
         // Latency probe: [frame id][0][0][0] 0x03 t_capture_us t_encoded_us (u64 BE). The PC answers with `T...`.
@@ -913,7 +1082,8 @@ final class Screen: NSObject, SCStreamOutput, SCStreamDelegate {
         }
         link.send(probe)
         frameID &+= 1
-        stats.sent(bytes: out.count + count * HDR, key: key, refine: refine, encodeMs: Double(encoded &- captured) / 1000)
+        stats.sent(bytes: out.count + count * HDR + parityBytes, parity: parityBytes, key: key, refresh: ltrRefresh,
+                   refine: refine, encodeMs: Double(encoded &- captured) / 1000)
         report()
     }
 }

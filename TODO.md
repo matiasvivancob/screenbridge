@@ -48,7 +48,10 @@ Ordered roughly by value. Tick or delete items as they finish and mirror the res
 - [ ] Low-latency RC: PC default is now `false` (2026-11-26, new configs only) and Mac pref `enc.llrc` overrides. Left: set the existing PC `config.json` to false or drop the option.
 - [ ] Measure PC decode/present latency per display; consider removing the 6 ms `MovePacer`.
 - [ ] Build and run the Mac sender changes of 2026-12-10 (probe, pacing, `cap.inactive`, `enc.refine`, `enc.delay0`); A/B each pref with the `latency display N` lines.
-- [ ] Loss recovery without keyframes: VideoToolbox long-term references (`EnableLTR`, PC acks frames) so a lost frame costs a small P-frame, not a 200-400 KB IDR.
+- [ ] Loss recovery (STATUS.md 2026-12-10, worktree `wt-loss-recovery`): build the Mac app, check the log for `video: FEC self-test passed` and `FEC 1 parity per 20 chunks` per display; with `bench.txt`, compare `fec_recovered`/`key_requests` in `bench.csv` and `key`/`req K` in `latency display N` against the current build.
+- [ ] LTR A/B: `defaults write com.matiasvivancob.screenbridge enc.ltr -bool true`, relaunch; expect `long-term references on`, then `ltr N` > 0 and `req R` instead of `K`. Watch for smeared/corrupt pictures after a loss (MF HEVC decoder with an LTR refresh after a gap is untested); if seen, `enc.ltr` false. Also try H.264 (LTR was introduced for H.264 low-latency; HEVC low-latency LTR is reported to work on recent macOS).
+- [ ] Tune `net.fec` (10 = more parity, survives longer bursts) from `fec_recovered` vs remaining `K` requests.
+- [ ] If losses are bursts longer than the group count (PC socket overflow), FEC can't fix them: watch `stalls` and consider a larger SO_RCVBUF or Reed-Solomon.
 - [ ] Gigabit USB-C Ethernet adapter on the Mac: on 100 Mbit/s every 100 KB frame takes ~8 ms on the wire.
 
 ## Cleanup and docs
