@@ -263,7 +263,8 @@ struct FECEncoder {
         self.chunk = chunk
         let lastLen = total - (count - 1) * chunk
         // A group's parity is as long as its longest member: a full chunk unless its only member is the last chunk.
-        acc = (0..<groups).map { g in [UInt8](repeating: 0, count: g + 1 < count ? chunk : lastLen) }
+        let n = count, c = chunk
+        acc = (0..<groups).map { g in [UInt8](repeating: 0, count: g + 1 < n ? c : lastLen) }
     }
 
     /// XORs chunk `index` (`n` bytes at `src`) into its group.
@@ -499,6 +500,9 @@ final class Screen: NSObject, SCStreamOutput, SCStreamDelegate {
     func makeSession() -> Bool {
         // Pref `enc.llrc` (bool) overrides the viewer's "L" message. Off = ~7 ms encode instead of ~9.5 ms (measured 2026-11-15).
         if let o = UserDefaults.standard.object(forKey: "enc.llrc") as? Bool { enc.lowLatencyRC = o }
+        // Pref `enc.speed` (bool, default true) overrides the viewer's "S". Measured 2026-12-10 (tools/vtbench, M1 Pro):
+        // speed priority cuts HEVC encode p50 ~3.5 ms and p95 4-10 ms for ~50% more bytes; it is refused with LLRC on.
+        enc.speed = UserDefaults.standard.object(forKey: "enc.speed") as? Bool ?? true
         if let s = session { VTCompressionSessionInvalidate(s) }
         session = nil
         // Destroyed on its own queue so an encode in flight finishes first (softQ never waits on q).
@@ -610,7 +614,7 @@ final class Screen: NSObject, SCStreamOutput, SCStreamDelegate {
                 default: e.codec = .h264
                 }
             case "F": if let v, v == 60 || v == 120 { e.fps = v }
-            case "S": e.speed = m == "S1"
+            case "S": e.speed = UserDefaults.standard.object(forKey: "enc.speed") as? Bool ?? true
             // Pref `enc.llrc` wins over the viewer (which repeats "L" every 2 s), as in makeSession().
             case "L": e.lowLatencyRC = UserDefaults.standard.object(forKey: "enc.llrc") as? Bool ?? (m == "L1")
             case "X":

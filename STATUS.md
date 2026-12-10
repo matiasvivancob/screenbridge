@@ -2,6 +2,12 @@
 
 Last updated: 2026-12-10. Update this whenever state changes.
 
+## 2026-12-10: first real numbers (beta.4 on the Mac) and 0.3.0-beta.5
+- Mac log after the beta.4 update: `video: adapter 1000 Mbit/s, pacing at 950 Mbit/s`: the Mac is on a gigabit link now, so the 100 Mbit dongle notes are stale. `MaxFrameDelayCount` is rejected (-12900) on all displays, so `enc.delay0` does nothing.
+- Production encode p50 6.8-7.0 ms, p95 7.2-12.2 ms (display 1, ~29 fps). Capture lag p95 spikes (95-843 ms) seen right after the update restart and at session end; not yet seen during normal use.
+- tools/vtbench on the M1 Pro (app running, not streaming): speed priority (`PrioritizeEncodingSpeedOverQuality`) is accepted with LLRC off and cuts encode p50 ~3.5 ms, p95 4-10 ms, for ~50% more bytes; LLRC is slower and serialises 3 sessions badly (1080p p50 ~100 ms); BGRA input +3.5 ms vs 420v; colour-tag mismatch +4 ms; slow output callback or CPU load blow up p95; first frame after 1 s idle +2.3 ms; wall/slot PTS after a pause adds 30-90 ms with frame-count PTS fine.
+- beta.5: speed priority on by default (Mac pref `enc.speed`, overrides the viewer's `S`), FEC + optional LTR (above), FECEncoder compile fix.
+
 ## 2026-12-10: video loss recovery: FEC parity + optional LTR (worktree `wt-loss-recovery`, uncommitted; Rust type-checked and tested, Swift not compiled, nothing run)
 - Why: a lost chunk cost a keyframe (200-400 KB, 16-32 ms on the 100 Mbit dongle), the main stutter cascade.
 - FEC (on by default once both ends have it): the viewer (PC and Linux) announces `X3` with its settings; the Mac then sends XOR parity (side-channel kind `0x04`) after each frame, one per 20 chunks, interleaved (pref `net.fec`, 0 = off). The viewer rebuilds one lost chunk per group with no round trip. Old viewers never send `X`, so they get no parity; old Macs ignore `X`/`A`/`R`. Swift checks a shared test vector at the first `X` (log `video: FEC self-test passed`) and sends no parity if it fails.
