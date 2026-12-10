@@ -91,6 +91,7 @@ pub fn run() {
             _ = PostMessageW(Some(HWND(h as _)), WM_STATUS, WPARAM(0), LPARAM(0));
         });
         crate::update::start(restart);
+        crate::update::start_menu_entry();
         on_status(hwnd); // status.json from a previous run must not say "sharing"
         if !std::env::args().any(|a| a == "--restart") {
             open_window(); // started by hand: show the main window (an update restart stays in the tray)

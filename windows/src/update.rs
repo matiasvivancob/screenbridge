@@ -28,6 +28,31 @@ pub fn exe() -> PathBuf {
     EXE.get_or_init(|| std::env::current_exe().unwrap_or_default()).clone()
 }
 
+/// The installed copy (%LOCALAPPDATA%\Programs\ScreenBridge) gets a Start menu entry if it has none. Never a
+/// Startup/Run entry: Defender flagged autostart as persistence.
+#[cfg(windows)]
+pub fn start_menu_entry() {
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, IPersistFile};
+    use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+    use windows::core::{HSTRING, Interface};
+    let exe = exe();
+    let (Some(local), Some(roaming)) = (std::env::var_os("LOCALAPPDATA"), std::env::var_os("APPDATA")) else { return };
+    let lnk = PathBuf::from(roaming).join(r"Microsoft\Windows\Start Menu\Programs\ScreenBridge.lnk");
+    if !exe.starts_with(PathBuf::from(local).join(r"Programs\ScreenBridge")) || lnk.exists() {
+        return;
+    }
+    std::thread::spawn(move || unsafe {
+        _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let made = (|| -> windows::core::Result<()> {
+            let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+            link.SetPath(&HSTRING::from(exe.as_path()))?;
+            link.SetWorkingDirectory(&HSTRING::from(exe.parent().unwrap_or(&exe)))?;
+            link.cast::<IPersistFile>()?.Save(&HSTRING::from(lnk.as_path()), true)
+        })();
+        log(&format!("Start menu entry: {}", made.map_or_else(|e| e.to_string(), |_| "added".into())));
+    });
+}
+
 /// One line for the menu: "Up to date", "Building v0.3.1…", "Update failed: …".
 pub fn status_text() -> String {
     STATUS.lock().unwrap().clone()

@@ -3,6 +3,9 @@
 Last updated: 2026-12-10. Update this whenever state changes.
 
 
+## 2026-12-10: Start menu entry for the self-updating PC copy
+- The tray adds `%APPDATA%\Microsoft\Windows\Start Menu\Programs\ScreenBridge.lnk` when it runs from `%LOCALAPPDATA%\Programs\ScreenBridge` and the entry is missing (`update::start_menu_entry`, IShellLinkW; logged in update.log). No Startup/Run entry.
+
 ## 2026-12-10: Linux machines as full clients (0.3.0-beta.3)
 - Home lists the Deck and the server as clients (`config.json` `linux_client` = its id; empty = the Mac). Start sharing with one: no Mac link; the PC opens a viewer (`viewer::open_tcp`) on the first enabled display's monitor that connects to its share server (TCP 47813, `i <pc_id>`, `s w h w`, `h` every second, length-prefixed H.264 NALs), and the keyboard and mouse go to it at once (`kvm::set_client`/`go_client`, the Deck path). The switch hotkey toggles to it; Pause/Break comes back and minimizes the viewer. Start adds the machine to `kvm.json` `machines` if missing.
 - Linux: `screenbridge.service` is wanted by `graphical-session.target` on the Deck and brellias-server (starts at desktop login; Deck only in Desktop Mode). auto_connect stays false. Undo: `systemctl --user remove-wants graphical-session.target screenbridge.service`.
