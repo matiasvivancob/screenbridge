@@ -454,6 +454,9 @@ static CONNECTED: AtomicBool = AtomicBool::new(false);
 /// The connection is (or is about to be) to the Deck instead of the Mac; WAIT: until it answers.
 static DECK: AtomicBool = AtomicBool::new(false);
 static DECK_WAIT: AtomicBool = AtomicBool::new(false);
+/// While sharing with a Linux machine instead of the Mac: its id (machines.json / cfg().machines). No Mac link then;
+/// the switch hotkey goes to it.
+static CLIENT: Mutex<Option<String>> = Mutex::new(None);
 /// Which of cfg().machines DECK means.
 static TARGET: AtomicUsize = AtomicUsize::new(0);
 static STREAM: Mutex<Option<Arc<TcpStream>>> = Mutex::new(None);
@@ -504,6 +507,7 @@ const WM_RETURN: u32 = WM_APP + 2;
 const WM_REHOOK: u32 = WM_APP + 3;
 const WM_BACK: u32 = WM_APP + 4;
 const WM_DECK: u32 = WM_APP + 5;
+const WM_GO_CLIENT: u32 = WM_APP + 6;
 // Clipboard window: payloads waiting in CLIP_IN.
 const WM_CLIP_IN: u32 = WM_APP + 1;
 
@@ -555,6 +559,8 @@ pub fn status() -> &'static str {
 pub fn status_text() -> String {
     match status() {
         "off" => "Off".into(),
+        "wait" if linux_client().is_some() && !DECK.load(SeqCst) => "On the PC (the switch hotkey goes to it)".into(),
+        "wait" if DECK_WAIT.load(SeqCst) => "Connecting…".into(),
         "wait" => "Connecting to the Mac…".into(),
         "pc" => "Connected · on the PC".into(),
         _ if DECK.load(SeqCst) => format!("On {}", cfg().machines.get(TARGET.load(SeqCst)).map_or("another machine", |t| &t.name)),
@@ -661,6 +667,27 @@ pub fn set_enabled(on: bool) {
     post_hook(WM_REHOOK, 0);
     apply(false);
     notify();
+}
+
+/// Which of cfg().machines is the Linux client, if sharing with one.
+fn linux_client() -> Option<usize> {
+    let id = CLIENT.lock().unwrap().clone()?;
+    cfg().machines.iter().position(|t| t.id == id)
+}
+
+/// Share with a Linux machine (its announced id) instead of the Mac, or None for the Mac. Call before `set_enabled`.
+pub fn set_client(id: Option<String>) {
+    let changed = *CLIENT.lock().unwrap() != id;
+    *CLIENT.lock().unwrap() = id;
+    reload(KvmCfg::load()); // the window may have just added the machine to kvm.json
+    if changed {
+        reconnect("client changed");
+    }
+}
+
+/// Moves the keyboard and mouse to the Linux client now (Start sharing).
+pub fn go_client() {
+    post_hook(WM_GO_CLIENT, 0);
 }
 
 /// Asks the Mac app to restart too; false when the Mac isn't linked.

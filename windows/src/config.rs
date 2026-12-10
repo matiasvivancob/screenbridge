@@ -29,6 +29,10 @@ pub struct Config {
     pub pc_id: String,
     /// Preferred Mac by announced name. Empty = the first Mac found.
     pub mac_name: String,
+    /// Sharing goes to this Linux machine (its announced id, machines.json) instead of the Mac. Empty = the Mac.
+    pub linux_client: String,
+    /// Linux machines (ids) whose own screens go off while they show here; back on when sharing stops.
+    pub blank_screen: Vec<String>,
     /// Manual "host" or "host:port", used instead of discovery when set (other subnets, VPNs).
     pub mac_address: String,
     pub displays: Vec<DisplayCfg>,
@@ -125,8 +129,10 @@ impl Codec {
 impl Default for Config {
     fn default() -> Self {
         Config {
-            pc_id: random_id(),
+            pc_id: new_id(),
             mac_name: String::new(),
+            linux_client: String::new(),
+            blank_screen: Vec::new(),
             mac_address: String::new(),
             // One virtual display per PC monitor, at that monitor's resolution.
             displays: monitors()
@@ -184,7 +190,7 @@ impl Config {
                     let _ = c.save();
                 }
                 if c.pc_id.is_empty() {
-                    c.pc_id = random_id();
+                    c.pc_id = new_id();
                     let _ = c.save();
                 }
                 c
@@ -247,6 +253,59 @@ pub fn load_machines() -> Vec<Machine> {
 
 pub fn save_machines(m: &[Machine]) {
     let _ = std::fs::write(dir().join("machines.json"), serde_json::to_string_pretty(m).unwrap());
+}
+
+/// One machine per name or IP: an entry not heard for 30 s while another with its name or IP was is the same machine
+/// under an old id (a reinstall or a new config announces a new one). Drops those and moves settings that named the
+/// old id (client, screen off, kvm.json Machines) to the newer one. True if any went.
+pub fn merge_machines(m: &mut Vec<Machine>) -> bool {
+    let renames = replaced(m);
+    if renames.is_empty() {
+        return false;
+    }
+    m.retain(|x| !renames.iter().any(|(old, _)| *old == x.id));
+    let mut c = Config::load();
+    let before = c.clone();
+    for (old, new) in &renames {
+        if c.linux_client == *old {
+            c.linux_client = new.clone();
+        }
+        for id in c.blank_screen.iter_mut().filter(|id| *id == old) {
+            *id = new.clone();
+        }
+    }
+    c.blank_screen.dedup();
+    if c != before {
+        let _ = c.save();
+    }
+    let path = dir().join("kvm.json");
+    if let Some(mut k) = std::fs::read_to_string(&path).ok().and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        && let Some(list) = k["machines"].as_array_mut()
+    {
+        let n = list.clone();
+        list.retain_mut(|t| match renames.iter().find(|(old, _)| t["id"] == old.as_str()) {
+            Some((_, new)) if n.iter().any(|o| o["id"] == new.as_str()) => false, // the newer one is there already
+            Some((_, new)) => {
+                t["id"] = new.as_str().into();
+                true
+            }
+            None => true,
+        });
+        if *list != n {
+            let _ = std::fs::write(&path, serde_json::to_string_pretty(&k).unwrap());
+        }
+    }
+    true
+}
+
+/// (old id, the id that replaced it), for `merge_machines`.
+fn replaced(m: &[Machine]) -> Vec<(String, String)> {
+    m.iter()
+        .filter_map(|x| {
+            let newer = m.iter().filter(|y| y.id != x.id && (y.name == x.name || y.ip == x.ip) && y.last_seen >= x.last_seen + 30);
+            newer.max_by_key(|y| y.last_seen).map(|y| (x.id.clone(), y.id.clone()))
+        })
+        .collect()
 }
 
 pub fn unix_now() -> u64 {
@@ -322,6 +381,21 @@ pub fn monitors() -> Vec<Monitor> {
 #[cfg(not(windows))]
 pub use crate::viewer::monitors;
 
+/// Linux: from /etc/machine-id (a distrobox sees the host's), so the machine keeps one id even if its config.json is
+/// replaced or never saved (the server announced a new id at every start and the PC listed it 7 times).
+#[cfg(not(windows))]
+fn new_id() -> String {
+    let Ok(m) = std::fs::read_to_string("/etc/machine-id") else { return random_id() };
+    // FNV-1a, twice with different seeds: stable across builds, and the machine-id itself isn't sent anywhere.
+    let fnv = |seed: u64| ("screenbridge:".bytes().chain(m.trim().bytes())).fold(seed, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3));
+    format!("{:016x}{:016x}", fnv(0xcbf29ce484222325), fnv(0x84222325cbf29ce4))
+}
+
+#[cfg(windows)]
+fn new_id() -> String {
+    random_id()
+}
+
 fn random_id() -> String {
     use std::hash::{BuildHasher, Hasher};
     // RandomState is seeded from the OS RNG; two draws give 128 random bits.
@@ -341,5 +415,22 @@ mod tests {
         assert!(old.cursor_overlay);
         let off: Config = serde_json::from_str(r#"{"cursor_overlay":false}"#).unwrap();
         assert!(!off.cursor_overlay);
+    }
+
+    #[test]
+    fn one_machine_per_name_or_ip() {
+        let m = |id: &str, name: &str, ip: &str, last_seen| Machine { id: id.into(), name: name.into(), ip: ip.into(), input: 1, screen: 1, last_seen };
+        let list = [
+            m("old1", "Brellias-Server", "192.168.1.95", 100),
+            m("deck", "Steam Deck", "192.168.1.110", 1000),
+            m("old2", "Brellias-Server", "192.168.1.104", 500),
+            m("new", "Brellias-Server", "192.168.1.104", 1000),
+            m("byip", "bazzite", "192.168.1.110", 900),
+            m("twin", "Brellias-Server", "192.168.1.120", 990), // both on now: two machines with one name stay
+        ];
+        let r = replaced(&list);
+        let to = |old: &str| r.iter().find(|(o, _)| o == old).map(|(_, n)| n.as_str());
+        assert_eq!((to("old1"), to("old2"), to("byip")), (Some("new"), Some("new"), Some("deck")));
+        assert_eq!((to("new"), to("deck"), to("twin")), (None, None, None));
     }
 }

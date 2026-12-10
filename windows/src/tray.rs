@@ -40,6 +40,8 @@ struct App {
 }
 
 static APP: Mutex<Option<App>> = Mutex::new(None);
+/// The Linux client's screen while sharing with one, and its name.
+static LINUX_VIEW: Mutex<Option<(crate::viewer::Handle, String)>> = Mutex::new(None);
 
 pub fn run() {
     unsafe {
@@ -167,6 +169,10 @@ unsafe fn on_status(hwnd: HWND) {
 
 /// status.json, read by the main window: whether we are sharing and what the link and keyboard/mouse are doing.
 fn write_status(link: &str) {
+    let link = match LINUX_VIEW.lock().unwrap().as_ref() {
+        Some((_, name)) => format!("{name}'s screen is on this PC"),
+        None => link.to_string(),
+    };
     let v = serde_json::json!({"sharing": sharing(&snapshot()), "link": link, "kvm": crate::kvm::status_text()});
     let p = crate::config::dir().join("status.json");
     let tmp = p.with_extension("tmp");
@@ -182,13 +188,55 @@ fn sharing(s: &LinkState) -> bool {
 /// Screens and keyboard/mouse together, with the Mac saved as `mac_name` (a running link to another Mac is dropped).
 fn start_sharing() {
     send(Command::Disconnect);
-    send(Command::Start);
+    close_linux_view();
+    let cfg = crate::config::Config::load();
+    let machine = crate::config::load_machines().into_iter().find(|m| !cfg.linux_client.is_empty() && m.id == cfg.linux_client);
+    let Some(m) = machine else {
+        crate::kvm::set_client(None);
+        send(Command::Start);
+        crate::kvm::set_enabled(true);
+        return;
+    };
+    // A Linux machine: its screen in a viewer on the first display's monitor, and the keyboard and mouse go to it.
+    crate::kvm::set_client(Some(m.id.clone()));
     crate::kvm::set_enabled(true);
+    if m.screen != 0
+        && let Ok(ip) = m.ip.parse::<std::net::IpAddr>()
+    {
+        let monitors = crate::config::monitors();
+        let want = cfg.displays.iter().find(|d| d.enabled).map(|d| d.monitor.clone()).unwrap_or_default();
+        if let Some(mon) = monitors.iter().find(|x| x.device == want).or(monitors.iter().find(|x| x.primary)).or(monitors.first()) {
+            let spec = crate::viewer::Spec {
+                id: 0,
+                display: 0,
+                port: 0,
+                peer: None,
+                monitor: mon.rect,
+                fullscreen: true,
+                title: format!("ScreenBridge · {}", m.name),
+                settings: crate::viewer::Settings { mbps: cfg.mbps, codec: cfg.codec, fps120: false, speed: cfg.speed, low_latency_rc: false, cursor_overlay: false },
+                cursors: Default::default(),
+            };
+            let (tx, _closed) = std::sync::mpsc::channel();
+            if let Ok(h) = crate::viewer::open_tcp(spec, std::net::SocketAddr::new(ip, m.screen), cfg.blank_screen.contains(&m.id), tx) {
+                *LINUX_VIEW.lock().unwrap() = Some((h, m.name.clone()));
+            }
+        }
+    }
+    crate::kvm::go_client();
+}
+
+fn close_linux_view() {
+    if let Some((h, _)) = LINUX_VIEW.lock().unwrap().take() {
+        h.close();
+    }
 }
 
 fn stop_sharing() {
     send(Command::Disconnect);
+    close_linux_view();
     crate::kvm::set_enabled(false);
+    crate::kvm::set_client(None);
 }
 
 fn send(c: Command) {
@@ -287,7 +335,9 @@ unsafe fn show_menu(hwnd: HWND) {
             _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
         }
         let on = sharing(&s);
-        let mac = crate::config::Config::load().mac_name;
+        let cfg = crate::config::Config::load();
+        let linux = crate::config::load_machines().into_iter().find(|m| !cfg.linux_client.is_empty() && m.id == cfg.linux_client);
+        let mac = linux.map_or(cfg.mac_name, |m| m.name);
         let start = if mac.is_empty() { "Start sharing with the Mac".to_string() } else { format!("Start sharing with {mac}") };
         _ = AppendMenuW(m, MF_STRING, ID_LINK, &HSTRING::from(if on { "Stop sharing".to_string() } else { start }.replace('&', "&&")));
         if on {

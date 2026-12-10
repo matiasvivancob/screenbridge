@@ -159,6 +159,8 @@ struct Settings {
     status: Status,
     /// The Mac chosen on Home; saved as `mac_name` when sharing starts.
     client: String,
+    /// A Linux machine chosen instead (its id); empty = the Mac in `client`.
+    client_linux: String,
 }
 
 #[derive(serde::Deserialize, Default)]
@@ -200,6 +202,7 @@ impl Settings {
             tab: Tab::Home,
             status: load_status(),
             client: config.mac_name.clone(),
+            client_linux: config.linux_client.clone(),
             kvm_saved: kvm.clone(),
             kvm,
             kvm_state: kvm::load_state(),
@@ -630,19 +633,21 @@ impl Settings {
     /// Host (this PC) and client (a Mac): nothing is shared until Start.
     fn home(&mut self, ui: &mut egui::Ui) {
         let sharing = self.status.sharing;
-        if self.client.is_empty() || !self.macs.iter().any(|m| m.name == self.client) {
+        if self.client_linux.is_empty() && (self.client.is_empty() || !self.macs.iter().any(|m| m.name == self.client)) {
             // Nothing chosen yet (or the chosen Mac was never seen here): take the Mac seen most recently.
             if let Some(m) = self.macs.iter().max_by_key(|m| m.last_seen) {
                 self.client = m.name.clone();
             }
         }
         let tray = unsafe { windows::Win32::UI::WindowsAndMessaging::FindWindowW(windows::core::w!("ScreenBridgeTray"), None) }.ok();
+        let linux = self.machines.iter().find(|m| !self.client_linux.is_empty() && m.id == self.client_linux).cloned();
+        let chosen_name = linux.as_ref().map_or(self.client.clone(), |m| m.name.clone());
         egui::ScrollArea::vertical().show(ui, |ui| {
             card(ui, "", |ui| {
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
                         if sharing {
-                            dot(ui, GREEN, egui::RichText::new(format!("Sharing with {}", self.client)).size(18.0).strong());
+                            dot(ui, GREEN, egui::RichText::new(format!("Sharing with {chosen_name}")).size(18.0).strong());
                             ui.label(format!("Screens: {}", self.status.link));
                             ui.label(format!("Keyboard and mouse: {}", self.status.kvm));
                         } else {
@@ -656,13 +661,33 @@ impl Settings {
                                 self.post(tray, crate::tray::WM_STOP);
                                 self.status.sharing = false; // until the tray confirms
                             }
-                        } else if ui.add_enabled(!self.client.is_empty() && tray.is_some(), primary("Start sharing")).clicked() {
+                        } else if ui.add_enabled(!chosen_name.is_empty() && tray.is_some(), primary("Start sharing")).clicked() {
                             let mut c = Config::load();
-                            c.mac_name = self.client.clone();
-                            match c.save() {
-                                Ok(()) => {
-                                    self.config.mac_name = self.client.clone();
-                                    self.saved.mac_name = self.client.clone();
+                            c.linux_client = self.client_linux.clone();
+                            c.blank_screen = self.config.blank_screen.clone();
+                            if linux.is_none() {
+                                c.mac_name = self.client.clone();
+                            }
+                            // A Linux machine takes the keyboard and mouse as one of the Machines; add it if it isn't yet.
+                            let added = match &linux {
+                                Some(m) if !self.kvm_saved.machines.iter().any(|t| t.id == m.id) => {
+                                    let mut k = KvmCfg::load();
+                                    k.machines.push(kvm::Target { id: m.id.clone(), name: m.name.clone(), address: m.ip.clone(), hotkey: String::new() });
+                                    k.save().map(|_| Some(k))
+                                }
+                                _ => Ok(None),
+                            };
+                            match added.and_then(|k| c.save().map(|_| k)) {
+                                Ok(k) => {
+                                    if let Some(k) = k {
+                                        self.kvm.machines = k.machines.clone();
+                                        self.kvm_saved.machines = k.machines;
+                                    }
+                                    self.config.mac_name = c.mac_name.clone();
+                                    self.saved.mac_name = c.mac_name.clone();
+                                    self.config.linux_client = c.linux_client.clone();
+                                    self.saved.linux_client = c.linux_client;
+                                    self.saved.blank_screen = c.blank_screen;
                                     self.post(tray, crate::tray::WM_START);
                                     self.status.sharing = true;
                                     self.status.link = "Connecting…".into();
@@ -692,18 +717,38 @@ impl Settings {
                 }
                 for mac in &self.macs {
                     let on = online(mac.last_seen);
-                    let chosen = self.client == mac.name;
+                    let chosen = self.client_linux.is_empty() && self.client == mac.name;
                     let r = ui.add_enabled_ui(!sharing, |ui| client_row(ui, chosen, on, &mac.name, "Screens, keyboard and mouse")).inner;
                     if r.clicked() {
                         self.client = mac.name.clone();
+                        self.client_linux.clear();
                     }
                 }
                 for m in &self.machines {
-                    let how = match self.kvm.machines.iter().find(|t| t.id == m.id).filter(|t| !t.hotkey.is_empty()) {
-                        Some(t) => format!("Keyboard and mouse with {} while sharing · screen not yet", t.hotkey),
-                        None => "Keyboard and mouse: turn it on in Machines · screen not yet".into(),
+                    let offers = match (m.screen != 0, m.input != 0) {
+                        (true, true) => "Its screen, keyboard and mouse",
+                        (false, true) => "Keyboard and mouse",
+                        (true, false) => "Its screen",
+                        _ => "Nothing announced yet",
                     };
-                    ui.add_enabled_ui(false, |ui| client_row(ui, false, online(m.last_seen), &m.name, &how));
+                    let chosen = self.client_linux == m.id;
+                    let r = ui.add_enabled_ui(!sharing, |ui| client_row(ui, chosen, online(m.last_seen), &m.name, offers)).inner;
+                    if r.clicked() {
+                        self.client_linux = m.id.clone();
+                    }
+                    if chosen && m.screen != 0 {
+                        let mut off = self.config.blank_screen.contains(&m.id);
+                        let label = format!("Turn off {}'s own screen while sharing (back on when sharing stops)", m.name);
+                        if ui.add_enabled(!sharing, egui::Checkbox::new(&mut off, label)).changed() {
+                            self.config.blank_screen.retain(|id| id != &m.id);
+                            if off {
+                                self.config.blank_screen.push(m.id.clone());
+                            }
+                        }
+                    }
+                }
+                if !sharing {
+                    ui.label(egui::RichText::new("With a Linux machine, Start puts the keyboard and mouse on it; the switch hotkey or Pause/Break comes back.").small().weak());
                 }
             });
         });

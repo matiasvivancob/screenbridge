@@ -31,7 +31,9 @@ fn main() {
     if let Ok(h) = std::fs::read_to_string("/proc/sys/kernel/hostname") {
         // In a distrobox the name is "<container>.<host>"; keep the host's.
         let h = std::env::var("CONTAINER_ID").ok().and_then(|c| h.trim().strip_prefix(&format!("{c}.")).map(str::to_string)).unwrap_or_else(|| h.trim().into());
-        unsafe { std::env::set_var("COMPUTERNAME", h) };
+        // A Steam Deck says so (Bazzite and SteamOS name it "bazzite"/"steamdeck"); "Jupiter" LCD, "Galileo" OLED.
+        let deck = std::fs::read_to_string("/sys/devices/virtual/dmi/id/product_name").is_ok_and(|p| matches!(p.trim(), "Jupiter" | "Galileo"));
+        unsafe { std::env::set_var("COMPUTERNAME", if deck { "Steam Deck".into() } else { h }) };
     }
     let rx = viewer::init();
     let args: Vec<String> = std::env::args().collect();

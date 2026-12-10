@@ -17,8 +17,12 @@ pub(super) fn reader() {
             std::thread::sleep(Duration::from_millis(300));
             continue;
         }
-        notify();
         let deck = DECK.load(SeqCst);
+        if !deck && linux_client().is_some() {
+            std::thread::sleep(Duration::from_millis(100)); // sharing with a Linux machine: no link to the Mac
+            continue;
+        }
+        notify();
         let (host, port) = {
             let c = cfg();
             if deck {

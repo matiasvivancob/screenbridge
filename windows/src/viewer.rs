@@ -1,4 +1,5 @@
-//! One viewer = one window on one monitor showing one Mac display. View-only: it never sends mouse or keyboard.
+//! One viewer = one window on one monitor showing one Mac display, or a Linux machine's extra monitor (`open_tcp`).
+//! View-only: it never sends mouse or keyboard.
 //! F11 fullscreen, F10 or right-click menu, Alt+F4 close. Each viewer runs its window and its network/render
 //! loop on their own threads, so several can run in one process. Wire format: docs/PROTOCOL.md.
 
@@ -6,7 +7,7 @@ use crate::cursor::{self, CursorImage, CursorState, CursorStore};
 use crate::video;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
-use std::net::{IpAddr, SocketAddr, UdpSocket};
+use std::net::{IpAddr, SocketAddr, TcpStream, UdpSocket};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
@@ -79,12 +80,32 @@ pub fn open(spec: Spec, closed: mpsc::Sender<usize>) -> std::io::Result<Handle> 
         _ = MFStartup(MF_VERSION, MFSTARTUP_FULL); // kept for the process lifetime; costs nothing until a viewer exists
     });
     let sock = UdpSocket::bind(("0.0.0.0", spec.port))?;
+    window(spec, Source::Udp(sock), closed)
+}
+
+/// A Linux machine's extra monitor (linux/src/share.rs): H.264 over TCP from `addr`, sized to this window's monitor.
+/// `blank`: that machine's own screens go off while it shows here.
+pub fn open_tcp(spec: Spec, addr: SocketAddr, blank: bool, closed: mpsc::Sender<usize>) -> std::io::Result<Handle> {
+    window(spec, Source::Tcp(addr, blank), closed)
+}
+
+enum Source {
+    Udp(UdpSocket),
+    Tcp(SocketAddr, bool),
+}
+
+fn window(spec: Spec, src: Source, closed: mpsc::Sender<usize>) -> std::io::Result<Handle> {
+    static MEDIA_FOUNDATION: std::sync::Once = std::sync::Once::new();
+    MEDIA_FOUNDATION.call_once(|| unsafe {
+        use windows::Win32::Media::MediaFoundation::{MF_VERSION, MFSTARTUP_FULL, MFStartup};
+        _ = MFStartup(MF_VERSION, MFSTARTUP_FULL);
+    });
     let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || window_thread(spec, sock, closed, tx));
+    std::thread::spawn(move || window_thread(spec, src, closed, tx));
     Ok(Handle { hwnd: rx.recv().map_err(|_| std::io::Error::other("viewer window failed"))? })
 }
 
-fn window_thread(spec: Spec, sock: UdpSocket, closed: mpsc::Sender<usize>, created: mpsc::Sender<isize>) {
+fn window_thread(spec: Spec, src: Source, closed: mpsc::Sender<usize>, created: mpsc::Sender<isize>) {
     let (cmd_tx, cmd_rx) = mpsc::channel();
     let s = &spec.settings;
     for c in [
@@ -156,7 +177,11 @@ fn window_thread(spec: Spec, sock: UdpSocket, closed: mpsc::Sender<usize>, creat
         let h = hwnd.0 as isize;
         let render = {
             let (stop, size, title, peer_ip) = (stop.clone(), size.clone(), spec.title.clone(), spec.peer);
-            std::thread::spawn(move || receive(sock, h, title, size, cmd_rx, stop, peer_ip, spec.cursors, spec.settings.cursor_overlay))
+            let screen = (m.right - m.left, m.bottom - m.top);
+            std::thread::spawn(move || match src {
+                Source::Udp(sock) => receive(sock, h, title, size, cmd_rx, stop, peer_ip, spec.cursors, spec.settings.cursor_overlay),
+                Source::Tcp(addr, blank) => receive_tcp(addr, blank, h, title, size, stop, screen),
+            })
         };
         let _ = created.send(h);
 
@@ -618,6 +643,151 @@ fn receive(sock: UdpSocket, hwnd: isize, title: String, size: Arc<AtomicU64>, cm
             }
             set_title(&status);
             (frames, bytes, dec_time, present_time, lost, stat_t) = (0, 0, Duration::ZERO, Duration::ZERO, 0, Instant::now());
+        }
+    }
+}
+
+/// The Linux side of `open_tcp`: says who we are and our screen size, then reads NAL units behind a 4-byte length
+/// (SPS, PPS, then one slice per picture) and shows each picture. Reconnects until the window closes.
+fn receive_tcp(addr: SocketAddr, blank: bool, hwnd: isize, title: String, size: Arc<AtomicU64>, stop: Arc<AtomicBool>, screen: (i32, i32)) {
+    use std::io::{Read, Write};
+    let hwnd = HWND(hwnd as _);
+    unsafe { _ = CoInitializeEx(None, COINIT_MULTITHREADED) };
+    crate::priority::set_thread_above_normal(true);
+    let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    let size = || {
+        let s = size.load(Ordering::Relaxed);
+        ((s >> 32) as u32, s as u32)
+    };
+    let set_title = |s: &str| unsafe { _ = SetWindowTextW(hwnd, &HSTRING::from(format!("{title} — {s}   [F11 fullscreen]"))) };
+    let gpu_new = || loop {
+        match video::Gpu::new(hwnd, monitor, size()) {
+            Ok(g) => break Some(g),
+            Err(e) => {
+                set_title(&format!("graphics error: {e}. Retrying…"));
+                if stop.load(Ordering::Relaxed) {
+                    break None;
+                }
+                std::thread::sleep(Duration::from_secs(1));
+            }
+        }
+    };
+    let Some(mut gpu) = gpu_new() else { return };
+    let pc_id = crate::config::Config::load().pc_id;
+    // share.rs takes 640..=4096 x 480..=4096; H.264 wants the width a multiple of 8.
+    let (w, h) = ((screen.0.clamp(640, 4096) & !7) as u32, (screen.1.clamp(480, 4096) & !1) as u32);
+    let sc = [0u8, 0, 0, 1];
+    while !stop.load(Ordering::Relaxed) {
+        set_title("connecting…");
+        let s = match TcpStream::connect_timeout(&addr, Duration::from_secs(3)) {
+            Ok(s) => s,
+            Err(e) => {
+                set_title(&format!("can't reach {addr}: {e}. Retrying…"));
+                for _ in 0..20 {
+                    if stop.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                continue;
+            }
+        };
+        let _ = s.set_nodelay(true);
+        let _ = s.set_read_timeout(Some(Duration::from_millis(50)));
+        if (&s).write_all(format!("i {pc_id}\ns {w} {h} {w} {}\n", blank as u8).as_bytes()).is_err() {
+            continue;
+        }
+        set_title("waiting for the picture (the first time, allow it on that screen)…");
+        let (mut dec, mut sps, mut pps): (Option<video::Decoder>, Vec<u8>, Vec<u8>) = (None, Vec::new(), Vec::new());
+        let mut last: Option<video::Picture> = None;
+        let mut drawn = size();
+        let mut data: Vec<u8> = Vec::new();
+        let mut tmp = vec![0u8; 1 << 16];
+        let mut beat = Instant::now();
+        let (mut frames, mut bytes, mut stat_t) = (0u32, 0usize, Instant::now());
+        let why = 'conn: loop {
+            if stop.load(Ordering::Relaxed) {
+                break "closed".to_string();
+            }
+            if beat.elapsed() > Duration::from_secs(1) {
+                if (&s).write_all(b"h\n").is_err() {
+                    break "send failed".into();
+                }
+                beat = Instant::now();
+            }
+            match (&s).read(&mut tmp) {
+                Ok(0) => break "closed there".into(),
+                Ok(n) => {
+                    data.extend_from_slice(&tmp[..n]);
+                    bytes += n;
+                }
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
+                Err(e) => break e.to_string(),
+            }
+            let mut at = 0;
+            while data.len() - at >= 4 {
+                let n = u32::from_be_bytes([data[at], data[at + 1], data[at + 2], data[at + 3]]) as usize;
+                if n == 0 || n >= 1 << 24 {
+                    break 'conn "not a ScreenBridge stream".into();
+                }
+                if data.len() - at < 4 + n {
+                    break;
+                }
+                let nal = &data[at + 4..at + 4 + n];
+                at += 4 + n;
+                match nal[0] & 31 {
+                    7 => sps = nal.to_vec(),
+                    8 => pps = nal.to_vec(),
+                    kind @ (1 | 5) => {
+                        let idr = kind == 5;
+                        if idr && dec.is_none() {
+                            dec = video::Decoder::new(&gpu.device, 0).map_err(|e| set_title(&format!("decoder error: {e}"))).ok();
+                        }
+                        let Some(d) = dec.as_mut() else { continue };
+                        let mut au = Vec::with_capacity(n + sps.len() + pps.len() + 12);
+                        if idr {
+                            for p in [&sps, &pps] {
+                                au.extend_from_slice(&sc);
+                                au.extend_from_slice(p);
+                            }
+                        }
+                        au.extend_from_slice(&sc);
+                        au.extend_from_slice(nal);
+                        if let Ok(Some(pic)) = d.decode(&au) {
+                            drawn = size();
+                            if gpu.present(&pic, drawn, None).is_err() {
+                                let Some(g) = gpu_new() else { break 'conn "closed".into() };
+                                gpu = g;
+                                dec = None; // tied to the old device; the next keyframe brings it back
+                            }
+                            last = Some(pic);
+                            frames += 1;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            data.drain(..at);
+            if size() != drawn
+                && let Some(p) = &last
+            {
+                drawn = size();
+                let _ = gpu.present(p, drawn, None);
+            }
+            if stat_t.elapsed() >= Duration::from_secs(1) {
+                let secs = stat_t.elapsed().as_secs_f64();
+                if frames > 0 {
+                    set_title(&format!("{:.0} fps · {:.1} Mbps · H.264", frames as f64 / secs, bytes as f64 * 8.0 / secs / 1e6));
+                } else if last.is_some() {
+                    set_title("idle (screen unchanged)");
+                }
+                (frames, bytes, stat_t) = (0, 0, Instant::now());
+            }
+        };
+        let _ = s.shutdown(std::net::Shutdown::Both);
+        if !stop.load(Ordering::Relaxed) {
+            set_title(&format!("disconnected ({why}). Reconnecting…"));
+            std::thread::sleep(Duration::from_secs(1));
         }
     }
 }

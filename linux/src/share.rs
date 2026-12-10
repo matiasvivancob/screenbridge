@@ -1,5 +1,6 @@
 //! This machine's extra monitor on another computer: whoever kvm.rs allows connects to TCP 47813 and gets H.264 for as
-//! long as it keeps sending anything (at least every 3 s), first `s width height points` of its screen (after `i <id>`, if it sends one). Stream: NAL units behind a 4-byte big-endian length, each
+//! long as it keeps sending anything (at least every 3 s), first `s width height points [blank]` of its screen (blank 1:
+//! this machine's own screens go off while it shows, and come back after it, or at the next start after a crash) (after `i <id>`, if it sends one). Stream: NAL units behind a 4-byte big-endian length, each
 //! picture one NAL unit. share.py makes the monitor and the video, so GStreamer stays out of this build.
 
 use std::io::{self, Read};
@@ -22,6 +23,7 @@ pub fn start() {
 fn serve() -> io::Result<()> {
     let l = TcpListener::bind(("0.0.0.0", PORT))?;
     println!("share: listening on {PORT}");
+    restore();
     let current: Arc<Mutex<Option<Child>>> = Arc::default();
     loop {
         let Ok((s, from)) = l.accept() else { continue };
@@ -63,6 +65,7 @@ fn serve() -> io::Result<()> {
             let old = current.lock().unwrap().take_if(|c| c.id() == pid);
             if let Some(c) = old {
                 end(c);
+                restore();
             }
             println!("share: {} gone ({why})", id.ip());
         });
@@ -80,18 +83,31 @@ fn stream(s: &TcpStream, first: &str) -> io::Result<Child> {
         .spawn()
 }
 
-fn screen(line: &[u8]) -> Option<[u32; 3]> {
+fn screen(line: &[u8]) -> Option<[u32; 4]> {
     let line = std::str::from_utf8(line).ok()?.lines().next()?.strip_prefix("s ")?;
-    let v: Vec<u32> = line.split(' ').map(|n| n.parse().ok()).collect::<Option<_>>()?;
-    let [w, h, points] = v.try_into().ok()?;
-    ((640..=4096).contains(&w) && (480..=4096).contains(&h) && (w / 3..=w).contains(&points)).then_some([w, h, points])
+    let mut v: Vec<u32> = line.split(' ').map(|n| n.parse().ok()).collect::<Option<_>>()?;
+    if v.len() == 3 {
+        v.push(0);
+    }
+    let [w, h, points, blank] = v.try_into().ok()?;
+    ((640..=4096).contains(&w) && (480..=4096).contains(&h) && (w / 3..=w).contains(&points) && blank <= 1).then_some([w, h, points, blank])
 }
 
 #[test]
 fn viewer_screen() {
-    assert_eq!(screen(b"s 3024 1900 1935\nh\n"), Some([3024, 1900, 1935]));
-    for bad in ["h\n", "", "s 3024 1900\n", "s 99999 1900 1935\n", "s 3024 1900 0\n", "s 3024 1900 -1\n"] {
+    assert_eq!(screen(b"s 3024 1900 1935\nh\n"), Some([3024, 1900, 1935, 0]));
+    assert_eq!(screen(b"s 3024 1900 1935 1\n"), Some([3024, 1900, 1935, 1]));
+    for bad in ["h\n", "", "s 3024 1900\n", "s 99999 1900 1935\n", "s 3024 1900 0\n", "s 3024 1900 -1\n", "s 3024 1900 1935 2\n"] {
         assert_eq!(screen(bad.as_bytes()), None);
+    }
+}
+
+/// Turns this machine's screens back on if a share turned them off (share.py keeps the list in blanked.json).
+fn restore() {
+    let token = crate::config::dir().join("share-token");
+    if crate::config::dir().join("blanked.json").exists() {
+        let r = Command::new("python3").args(["-c", include_str!("share.py"), "restore"]).arg(token).stdin(Stdio::null()).status();
+        println!("share: own screens restore: {r:?}");
     }
 }
 

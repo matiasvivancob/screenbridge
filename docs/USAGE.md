@@ -5,8 +5,12 @@
 **Nothing connects on its own.** The PC is the host: its monitors, keyboard and mouse. The main window (opens when you
 start ScreenBridge by hand, and from the tray) has a **Home** tab: pick the client (a Mac seen on the network) and press
 **Start sharing**. That links to that Mac, turns every enabled display on and shares the keyboard and mouse.
-**Stop sharing** turns all of it off. Linux machines (Steam Deck, server) are listed too; while sharing they take the
-keyboard and mouse with their hotkey (Machines tab). Their screens can't be shown on the PC yet.
+**Stop sharing** turns all of it off. Linux machines (Steam Deck, server) can be the client too: Start shows their
+extra monitor full screen on the PC's main monitor and moves the keyboard and mouse onto it; Pause/Break comes back to
+the PC, the switch hotkey goes over again. The first time, the Linux machine may ask on its own screen to allow screen
+sharing. ScreenBridge there starts at desktop login (the Deck: Desktop Mode only). Ticking "Turn off its own screen
+while sharing" under a Linux machine darkens its own screens while its extra monitor is on the PC; they come back on
+when sharing stops or the PC drops away.
 The other tabs (Displays, Layout, Keys, Clipboard, Machines) are the settings.
 
 While sharing, each display still toggles on its own from either computer, and the link survives the Mac sleeping and

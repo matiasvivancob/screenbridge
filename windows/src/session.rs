@@ -40,7 +40,7 @@ pub fn discover(macs: Macs) {
                     machines.push(m);
                     true
                 }
-            };
+            } | config::merge_machines(&mut machines);
             if changed || saved_m.elapsed() > Duration::from_secs(4) {
                 config::save_machines(&machines);
                 saved_m = Instant::now();

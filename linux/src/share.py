@@ -1,13 +1,18 @@
-# Run by share.rs: adds a virtual monitor through the desktop portal (which asks on this screen the first time) and
+# Run by share.rs: adds a virtual monitor through the desktop portal (which asks on this screen the first time), or,
+# if the desktop can't or won't make one, mirrors one of its screens (SB_SHARE_MIRROR=1 mirrors straight away), and
 # writes it to stdout as H.264 NAL units, each behind a 4-byte big-endian length. Arguments: kbps, token file, and the
-# viewer's screen if it said: width, height, width in points.
-import json, math, os, random, signal, subprocess, sys
+# viewer's screen if it said: width, height, width in points, and 1 to turn this machine's own screens off while it
+# shows (only beside a virtual monitor). `share.py restore <token file>` turns them back on (share.rs, after each share
+# and at start, so a crash can't leave them off).
+import json, math, os, random, shutil, signal, subprocess, sys
 
 import gi
 gi.require_version("Gst", "1.0")
 from gi.repository import Gio, GLib, Gst
 
-kbps, token_file = int(sys.argv[1]), sys.argv[2]
+token_file = sys.argv[2]
+kbps = 0 if sys.argv[1] == "restore" else int(sys.argv[1])
+blanked = os.path.join(os.path.dirname(token_file), "blanked.json")
 signal.signal(signal.SIGTERM, signal.SIG_DFL)
 Gst.init(None)
 loop = GLib.MainLoop()
@@ -18,11 +23,72 @@ def fail(why):
     os._exit(1)
 
 
+def kscreen(*args):
+    """KDE's display settings; from a distrobox, on the host."""
+    cmd = ["kscreen-doctor"] if shutil.which("kscreen-doctor") else ["distrobox-host-exec", "kscreen-doctor"]
+    return subprocess.run([*cmd, *args], capture_output=True, text=True, timeout=5, check=True).stdout
+
+
+def mutter(method, args=None):
+    """GNOME's display settings."""
+    bus = Gio.bus_get_sync(Gio.BusType.SESSION)
+    d = "org.gnome.Mutter.DisplayConfig"
+    return bus.call_sync(d, "/" + d.replace(".", "/"), d, method, args, None, 0, 5000, None).unpack()
+
+
+def screens():
+    """The desktop ("kde" or "gnome") and the names of its screens that are on."""
+    try:
+        return "kde", [o["name"] for o in json.loads(kscreen("-j"))["outputs"] if o.get("enabled")]
+    except Exception:
+        _, _, logical, _ = mutter("GetCurrentState")
+        return "gnome", sorted({m[0] for l in logical for m in l[5]})
+
+
+def turn(desk, names, on):
+    """Turns these screens on or off. Off only while another screen (the virtual monitor) stays on."""
+    if not names:
+        return
+    if desk == "kde":
+        kscreen(*(f"output.{n}.{'enable' if on else 'disable'}" for n in names))
+        return
+    serial, monitors, logical, _ = mutter("GetCurrentState")
+    mode = {m[0][0]: next((x for x in m[1] if x[6].get("is-current")), None) or next((x for x in m[1] if x[6].get("is-preferred")), m[1][0]) for m in monitors}
+    keep = logical if on else [l for l in logical if not {c[0] for c in l[5]} & set(names)]
+    if not keep:
+        raise RuntimeError("no other screen would stay on")
+    out = [(l[0], l[1], l[2], l[3], l[4], [(c[0], mode[c[0]][0], {}) for c in l[5]]) for l in keep]
+    if on:  # back to the right of the others
+        x = max((l[0] + round(mode[l[5][0][0]][1] / l[2]) for l in keep), default=0)
+        for n in names:
+            if n in mode and n not in {c[0] for l in keep for c in l[5]}:
+                scale = mode[n][4]
+                out.append((x, 0, scale, 0, False, [(n, mode[n][0], {})]))
+                x += round(mode[n][1] / scale)
+    left, top = min(l[0] for l in out), min(l[1] for l in out)
+    out = [(l[0] - left, l[1] - top, l[2], l[3], l[4] or (i == 0 and not any(o[4] for o in out)), l[5]) for i, l in enumerate(out)]
+    mutter("ApplyMonitorsConfig", GLib.Variant("(uua(iiduba(ssa{sv}))a{sv})", (serial, 1, out, {})))  # 1: until the next change, not saved
+
+
+def restore():
+    try:
+        with open(blanked) as f:
+            desk, names = json.load(f)
+    except OSError:
+        return
+    on = screens()[1]
+    turn(desk, [n for n in names if n not in on], True)
+    os.remove(blanked)
+    print("share: own screens back on", file=sys.stderr, flush=True)
+
+
+if sys.argv[1] == "restore":
+    restore()
+    sys.exit(0)
+
+
 def fit(w, h, points):
     """Gives the new monitor the viewer's resolution (the portal always makes 1920x1080)."""
-    def kscreen(*args):
-        return subprocess.run(["kscreen-doctor", *args], capture_output=True, text=True, timeout=5, check=True).stdout
-
     def look():
         outs = json.loads(kscreen("-j"))["outputs"]
         me = next(o for o in outs if o["name"].endswith(".ScreenBridge"))
@@ -61,8 +127,14 @@ def portal():
         os.makedirs(os.path.dirname(entry), exist_ok=True)
         with open(entry, "w") as f:
             f.write(f"[Desktop Entry]\nType=Application\nName=ScreenBridge\nNoDisplay=true\nExec={os.readlink(f'/proc/{os.getppid()}/exe')}\n")
-    bus.call_sync(name, path, "org.freedesktop.host.portal.Registry", "Register", GLib.Variant("(sa{sv})", (app, {})), None, 0, -1, None)
+    try:
+        bus.call_sync(name, path, "org.freedesktop.host.portal.Registry", "Register", GLib.Variant("(sa{sv})", (app, {})), None, 0, -1, None)
+    except GLib.Error:  # portals before 1.19 (Ubuntu 24.04, Zorin 18) don't have it; the dialog just names the app less well
+        pass
     me = bus.get_unique_name()[1:].replace(".", "_")
+
+    class Refused(Exception):
+        pass
 
     def ask(method, sig, *args, **opts):
         token = f"sb{random.randrange(1 << 30)}"
@@ -80,26 +152,68 @@ def portal():
         bus.signal_unsubscribe(sub)
         code, result = got[0]
         if code:
-            fail(f"{method}: not allowed on this screen")
+            raise Refused(f"{method}: not allowed on this screen")
         return result
 
-    session = ask("CreateSession", "(a{sv})", session_handle_token="sb")["session_handle"]
+    def start(kind):
+        """One portal session: 4 = a new virtual monitor, 1 = an existing screen. Each remembers its own answer."""
+        session = ask("CreateSession", "(a{sv})", session_handle_token=f"sb{kind}")["session_handle"]
+        opts = {"types": kind, "cursor_mode": 2, "persist_mode": 2}  # pointer in the picture, remember the answer
+        tokens = token_file if kind == 4 else token_file + ".mirror"
+        try:
+            opts["restore_token"] = open(tokens).read()
+        except OSError:
+            pass
+        try:
+            ask("SelectSources", "(oa{sv})", session, **opts)
+            r = ask("Start", "(osa{sv})", session, "")
+        except Exception:
+            bus.call_sync(name, session, "org.freedesktop.portal.Session", "Close", None, None, 0, -1, None)
+            raise
+        if "restore_token" in r:
+            with open(os.open(tokens, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+                f.write(r["restore_token"])
+        return session, r
+
+    try:
+        offered = bus.call_sync(name, path, "org.freedesktop.DBus.Properties", "Get", GLib.Variant("(ss)", (cast, "AvailableSourceTypes")), None, 0, -1, None).unpack()[0]
+    except Exception:
+        offered = 1
+    try:
+        restore()  # a share this one replaces may have left them off
+        before = screens()
+    except Exception as e:
+        before = None
+        print("share: can't see this machine's screens:", repr(e), file=sys.stderr, flush=True)
+    kinds = [4, 1] if offered & 4 and not os.getenv("SB_SHARE_MIRROR") else [1]
+    for kind in kinds:
+        try:
+            session, r = start(kind)
+            break
+        except Exception as e:
+            print(f"share: {'virtual monitor' if kind == 4 else 'mirror'}: {e}", file=sys.stderr, flush=True)
+    else:
+        fail("not allowed on this screen")
+    print(f"share: {'virtual monitor' if kind == 4 else 'mirroring a screen'}", file=sys.stderr, flush=True)
     bus.signal_subscribe(name, "org.freedesktop.portal.Session", "Closed", session, None, 0, lambda *a: fail("stopped on this screen"))
-    opts = {"types": 4, "cursor_mode": 2, "persist_mode": 2}  # virtual monitor, pointer in the picture, remember the answer
     try:
-        opts["restore_token"] = open(token_file).read()
-    except OSError:
-        pass
-    ask("SelectSources", "(oa{sv})", session, **opts)
-    r = ask("Start", "(osa{sv})", session, "")
-    if "restore_token" in r:
-        with open(os.open(token_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
-            f.write(r["restore_token"])
-    try:
-        if len(sys.argv) > 3:
+        if kind == 4 and len(sys.argv) > 3:
             fit(*map(int, sys.argv[3:6]))
     except Exception as e:
         print("share: keeps its resolution:", repr(e), file=sys.stderr, flush=True)
+    try:
+        if kind == 4 and before:
+            desk, names = before
+            if len(sys.argv) > 6 and sys.argv[6] == "1":
+                with open(blanked, "w") as f:  # written first: restore() needs it even if this dies halfway
+                    json.dump(before, f)
+                turn(desk, names, False)
+                print("share: own screens off:", *names, file=sys.stderr, flush=True)
+            else:  # KDE may bring back an earlier "off" for this set of screens
+                on = screens()[1]
+                turn(desk, [n for n in names if n not in on], True)
+    except Exception as e:
+        print("share: own screens unchanged:", repr(e), file=sys.stderr, flush=True)
 
     def source():
         _, fds = bus.call_with_unix_fd_list_sync(name, path, cast, "OpenPipeWireRemote", GLib.Variant("(oa{sv})", (session, {})), None, 0, -1, None, None)

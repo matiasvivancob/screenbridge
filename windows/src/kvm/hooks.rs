@@ -264,6 +264,9 @@ pub(super) fn leave(h: &mut Hooks, tell_mac: bool) {
             std::thread::sleep(Duration::from_millis(100));
             reconnect("left the Deck");
         });
+        if linux_client().is_some() {
+            show_viewers(false); // its screen's viewer
+        }
     } else if cfg().screen_change {
         show_viewers(false);
     }
@@ -562,6 +565,10 @@ pub(super) fn switch(h: &mut Hooks) {
         }
         return;
     }
+    if let Some(i) = linux_client() {
+        to_deck(h, i);
+        return;
+    }
     if !CONNECTED.load(SeqCst) || DECK.load(SeqCst) {
         return;
     }
@@ -691,7 +698,17 @@ pub(super) fn hook_thread(ready: SyncSender<()>) {
         match msg.message {
             WM_REHOOK => HOOKS.with_borrow_mut(hook),
             WM_LEAVE => HOOKS.with_borrow_mut(|h| leave(h, msg.wParam.0 != 0)),
-            WM_DECK if DECK.load(SeqCst) && CONNECTED.load(SeqCst) && !REMOTE.load(SeqCst) => HOOKS.with_borrow_mut(|h| enter(h, "e 0.5".into())),
+            WM_DECK if DECK.load(SeqCst) && CONNECTED.load(SeqCst) && !REMOTE.load(SeqCst) => HOOKS.with_borrow_mut(|h| {
+                if linux_client().is_some() {
+                    show_viewers(true);
+                }
+                enter(h, "e 0.5".into())
+            }),
+            WM_GO_CLIENT if !DECK.load(SeqCst) => {
+                if let Some(i) = linux_client() {
+                    HOOKS.with_borrow_mut(|h| to_deck(h, i));
+                }
+            }
             WM_BACK if REMOTE.load(SeqCst) => HOOKS.with_borrow_mut(|h| {
                 leave(h, false);
                 if let Some(p) = h.back_to.take() {
