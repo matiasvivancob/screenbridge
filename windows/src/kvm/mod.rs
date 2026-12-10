@@ -35,7 +35,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU32, AtomicU64, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU32, AtomicU64, AtomicUsize, Ordering::SeqCst};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime};
@@ -79,9 +79,13 @@ pub struct KvmCfg {
     /// Switches computers: brings the Mac screens' viewers up and the keyboard and mouse to the Mac, or back.
     /// Like "Ctrl+Shift+Alt+Home"; empty = off.
     pub hotkey: String,
-    /// Steam Deck (or other Linux ScreenBridge) address, and the hotkey that switches to it and back; empty = off.
-    pub deck: String,
-    pub deck_hotkey: String,
+    /// Linux machines (Steam Deck, ...) the keyboard and mouse can switch to, each with its own hotkey (Machines tab).
+    pub machines: Vec<Target>,
+    /// Before the Machines tab: one machine's address and hotkey. Read once, moved into `machines`.
+    #[serde(skip_serializing)]
+    deck: String,
+    #[serde(skip_serializing)]
+    deck_hotkey: String,
     /// Pushing this side of PC screen `ipad_screen` (index as in Layout; None = primary) jumps straight to the
     /// iPad: top, bottom, left, right or off.
     pub ipad_side: String,
@@ -98,7 +102,49 @@ pub struct KvmCfg {
 
 impl Default for KvmCfg {
     fn default() -> Self {
-        KvmCfg { enabled: false, host: "auto".into(), port: 47812, gain: 1.0, raw: true, clip: true, side: "bottom".into(), offset: None, mods: [0, 2, 1], hotkey: "Ctrl+Shift+Alt+Home".into(), deck: String::new(), deck_hotkey: "Ctrl+Shift+Alt+End".into(), ipad_side: "bottom".into(), ipad_screen: None, edge_continuity: true, ipad_without_edge: false, screen_change: true, poll_ms: 1 }
+        KvmCfg { enabled: false, host: "auto".into(), port: 47812, gain: 1.0, raw: true, clip: true, side: "bottom".into(), offset: None, mods: [0, 2, 1], hotkey: "Ctrl+Shift+Alt+Home".into(), machines: Vec::new(), deck: String::new(), deck_hotkey: String::new(), ipad_side: "bottom".into(), ipad_screen: None, edge_continuity: true, ipad_without_edge: false, screen_change: true, poll_ms: 1 }
+    }
+}
+
+/// A Linux machine this PC's keyboard and mouse can switch to.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default)]
+pub struct Target {
+    /// Its announced id (machines.json); empty = only `address` is known.
+    pub id: String,
+    pub name: String,
+    /// Last known IP, or "ip:port"; used while it isn't announcing.
+    pub address: String,
+    /// Switches the keyboard and mouse to it and back, like "Ctrl+Shift+Alt+End"; empty = off.
+    pub hotkey: String,
+}
+
+/// Machines saved by IP only take the id and name they announce from that IP. True if any changed.
+pub fn adopt(targets: &mut [Target], heard: &[config::Machine]) -> bool {
+    let mut changed = false;
+    for t in targets.iter_mut().filter(|t| t.id.is_empty()) {
+        let ip = t.address.rsplit_once(':').map_or(t.address.as_str(), |(h, _)| h);
+        if let Some(m) = heard.iter().find(|m| m.ip == ip) {
+            t.id = m.id.clone();
+            t.name = m.name.clone();
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Where to reach a target's keyboard and mouse: its announced IP and port, else its saved address.
+fn target_addr(t: &Target) -> (String, u16) {
+    target_addr_in(t, &config::load_machines())
+}
+
+fn target_addr_in(t: &Target, heard: &[config::Machine]) -> (String, u16) {
+    if let Some(m) = heard.iter().find(|m| !t.id.is_empty() && m.id == t.id) {
+        return (m.ip.clone(), if m.input == 0 { 47812 } else { m.input });
+    }
+    match t.address.rsplit_once(':').and_then(|(h, p)| Some((h.to_string(), p.parse().ok()?))) {
+        Some(a) => a,
+        None => (t.address.clone(), 47812),
     }
 }
 
@@ -125,7 +171,8 @@ fn write_atomic(name: &str, s: &str) -> std::io::Result<()> {
 impl KvmCfg {
     /// kvm.json; on first run, the layout and keys from KvmBridge's kvm.ini (left disabled, so the two never hook at once).
     pub fn load() -> KvmCfg {
-        if let Some(c) = std::fs::read_to_string(path("kvm.json")).ok().and_then(|s| serde_json::from_str(s.trim_start_matches('\u{feff}')).ok()) {
+        if let Some(mut c) = std::fs::read_to_string(path("kvm.json")).ok().and_then(|s| serde_json::from_str::<KvmCfg>(s.trim_start_matches('\u{feff}')).ok()) {
+            c.migrate();
             return c;
         }
         let mut c = KvmCfg::default();
@@ -154,6 +201,16 @@ impl KvmCfg {
             save_state(&st);
         }
         c
+    }
+
+    /// An old `deck`/`deck_hotkey` becomes a machine, found by IP until `adopt` gives it the id it announces.
+    fn migrate(&mut self) {
+        if !self.deck.is_empty() && self.machines.is_empty() {
+            let hotkey = if self.deck_hotkey.is_empty() { "Ctrl+Shift+Alt+End".into() } else { self.deck_hotkey.clone() };
+            self.machines.push(Target { id: String::new(), name: "Steam Deck".into(), address: self.deck.clone(), hotkey });
+        }
+        self.deck.clear();
+        self.deck_hotkey.clear();
     }
 
     pub fn save(&self) -> std::io::Result<()> {
@@ -396,6 +453,8 @@ static CONNECTED: AtomicBool = AtomicBool::new(false);
 /// The connection is (or is about to be) to the Deck instead of the Mac; WAIT: until it answers.
 static DECK: AtomicBool = AtomicBool::new(false);
 static DECK_WAIT: AtomicBool = AtomicBool::new(false);
+/// Which of cfg().machines DECK means.
+static TARGET: AtomicUsize = AtomicUsize::new(0);
 static STREAM: Mutex<Option<Arc<TcpStream>>> = Mutex::new(None);
 static LAST_RX: AtomicU64 = AtomicU64::new(0);
 /// Accumulated motion, flushed every 4 ms; also the lock that keeps a click from overtaking the move before it.
@@ -492,13 +551,13 @@ pub fn status() -> &'static str {
     }
 }
 
-pub fn status_text() -> &'static str {
+pub fn status_text() -> String {
     match status() {
-        "off" => "Off",
-        "wait" => "Connecting to the Mac…",
-        "pc" => "Connected · on the PC",
-        _ if DECK.load(SeqCst) => "On the Steam Deck",
-        _ => "On the Mac",
+        "off" => "Off".into(),
+        "wait" => "Connecting to the Mac…".into(),
+        "pc" => "Connected · on the PC".into(),
+        _ if DECK.load(SeqCst) => format!("On {}", cfg().machines.get(TARGET.load(SeqCst)).map_or("another machine", |t| &t.name)),
+        _ => "On the Mac".into(),
     }
 }
 
@@ -576,7 +635,7 @@ fn reload(new: KvmCfg) {
             std::thread::sleep(Duration::from_millis(200));
             reconnect("disabled");
         });
-    } else if old.host != new.host || old.port != new.port || old.deck != new.deck || !old.enabled {
+    } else if old.host != new.host || old.port != new.port || (DECK.load(SeqCst) && old.machines != new.machines) || !old.enabled {
         reconnect("settings changed");
     }
     post_hook(WM_REHOOK, 0);
@@ -648,6 +707,20 @@ pub fn run_standalone() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_deck_setting_becomes_a_machine_with_its_id() {
+        let mut c: KvmCfg = serde_json::from_str(r#"{"enabled": true, "deck": "192.168.1.110", "deck_hotkey": "Ctrl+Shift+Alt+End"}"#).unwrap();
+        c.migrate();
+        assert_eq!(c.machines, vec![Target { id: "".into(), name: "Steam Deck".into(), address: "192.168.1.110".into(), hotkey: "Ctrl+Shift+Alt+End".into() }]);
+        let heard = [config::Machine { id: "abc123".into(), name: "steamdeck".into(), ip: "192.168.1.110".into(), input: 47812, screen: 47813, last_seen: 0 }];
+        assert!(adopt(&mut c.machines, &heard));
+        assert_eq!((c.machines[0].id.as_str(), c.machines[0].name.as_str()), ("abc123", "steamdeck"));
+        let json = serde_json::to_string(&c).unwrap();
+        assert!(!json.contains("\"deck\"") && !json.contains("deck_hotkey"));
+        // Found by id at its new IP from then on.
+        assert_eq!(target_addr_in(&c.machines[0], &[config::Machine { ip: "192.168.1.120".into(), ..heard[0].clone() }]), ("192.168.1.120".into(), 47812));
+    }
 
     #[test]
     fn keys_map_like_kvmbridge() {

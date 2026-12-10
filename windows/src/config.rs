@@ -229,6 +229,29 @@ pub fn save_discovered(macs: &[DiscoveredMac]) {
     let _ = std::fs::write(dir().join("discovered.json"), serde_json::to_string_pretty(macs).unwrap());
 }
 
+/// Linux machines (Steam Deck, ...) heard on the network ("target" announcements, docs/PROTOCOL.md), written by the
+/// tray app and read by the KVM and the settings window.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default)]
+pub struct Machine {
+    pub id: String,
+    pub name: String,
+    pub ip: String,
+    /// KVM port (keyboard and mouse); 0 = not offered.
+    pub input: u16,
+    /// Extra-monitor stream port; 0 = not offered.
+    pub screen: u16,
+    pub last_seen: u64, // unix seconds
+}
+
+pub fn load_machines() -> Vec<Machine> {
+    std::fs::read_to_string(dir().join("machines.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+}
+
+pub fn save_machines(m: &[Machine]) {
+    let _ = std::fs::write(dir().join("machines.json"), serde_json::to_string_pretty(m).unwrap());
+}
+
 pub fn unix_now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }

@@ -21,9 +21,12 @@ pub(super) fn reader() {
         let deck = DECK.load(SeqCst);
         let (host, port) = {
             let c = cfg();
-            (if deck { c.deck.clone() } else { c.host.clone() }, c.port)
+            if deck {
+                c.machines.get(TARGET.load(SeqCst)).map(target_addr).unwrap_or_default()
+            } else {
+                (resolve_host(&c.host), c.port)
+            }
         };
-        let host = resolve_host(&host);
         let s = match (host.as_str(), port).to_socket_addrs().ok().and_then(|mut a| a.next()) {
             None => {
                 klog(&format!("can't resolve {host}:{port}"));
@@ -44,6 +47,8 @@ pub(super) fn reader() {
         };
         if let Some(s) = s
             && let Ok(w) = s.try_clone()
+            // A Linux machine trusts the first id it hears (its seat) and refuses others (docs/PROTOCOL.md).
+            && (!deck || (&s).write_all(format!("i {}\n", config::Config::load().pc_id).as_bytes()).is_ok())
         {
             let _ = s.set_nodelay(true);
             let _ = s.set_write_timeout(Some(Duration::from_secs(2))); // a stuck Mac fails the write, not the sender

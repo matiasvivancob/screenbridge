@@ -24,9 +24,29 @@ pub fn discover(macs: Macs) {
     let Ok(sock) = UdpSocket::bind(("0.0.0.0", config::DISCOVERY_PORT)) else { return };
     let mut buf = [0u8; 2048];
     let mut saved = Instant::now() - Duration::from_secs(60);
+    let mut machines = config::load_machines();
+    let mut saved_m = Instant::now() - Duration::from_secs(60);
     loop {
         let Ok((n, from)) = sock.recv_from(&mut buf) else { continue };
         let Ok(v) = serde_json::from_slice::<Value>(&buf[..n]) else { continue };
+        if v["type"] == "target" {
+            // A Linux machine. Kept by id, so a new IP or name still finds it.
+            let Some(id) = v["id"].as_str().filter(|id| (1..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')) else { continue };
+            let port = |k: &str| v[k].as_u64().and_then(|p| u16::try_from(p).ok()).unwrap_or(0);
+            let m = config::Machine { id: id.into(), name: v["name"].as_str().unwrap_or("Linux").chars().take(64).collect(), ip: from.ip().to_string(), input: port("input"), screen: port("screen"), last_seen: config::unix_now() };
+            let changed = match machines.iter_mut().find(|x| x.id == m.id) {
+                Some(x) => config::Machine { last_seen: m.last_seen, ..std::mem::replace(x, m.clone()) } != m,
+                None => {
+                    machines.push(m);
+                    true
+                }
+            };
+            if changed || saved_m.elapsed() > Duration::from_secs(4) {
+                config::save_machines(&machines);
+                saved_m = Instant::now();
+            }
+            continue;
+        }
         if v["type"] != "announce" {
             continue;
         }

@@ -35,6 +35,7 @@ struct Settings {
     saved: Config,
     monitors: Vec<Monitor>,
     macs: Vec<DiscoveredMac>,
+    machines: Vec<config::Machine>,
     next_discovery: Instant,
     error: Option<String>,
     saved_notice: bool,
@@ -55,6 +56,7 @@ enum Tab {
     Layout,
     Keys,
     Clipboard,
+    Machines,
 }
 
 impl Settings {
@@ -75,6 +77,7 @@ impl Settings {
             config,
             monitors: config::monitors(),
             macs: config::load_discovered(),
+            machines: config::load_machines(),
             next_discovery: Instant::now() + DISCOVERY_INTERVAL,
             error: None,
             saved_notice: false,
@@ -138,6 +141,7 @@ impl eframe::App for Settings {
         let now = Instant::now();
         if now >= self.next_discovery {
             self.macs = config::load_discovered();
+            self.machines = config::load_machines();
             self.kvm_state = kvm::load_state();
             self.next_discovery = now + DISCOVERY_INTERVAL;
         }
@@ -176,7 +180,7 @@ impl eframe::App for Settings {
 
         egui::CentralPanel::default().show(ui, |ui| {
             ui.horizontal(|ui| {
-                for (t, name) in [(Tab::Displays, "Displays"), (Tab::Layout, "Layout"), (Tab::Keys, "Keys"), (Tab::Clipboard, "Clipboard")] {
+                for (t, name) in [(Tab::Displays, "Displays"), (Tab::Layout, "Layout"), (Tab::Keys, "Keys"), (Tab::Clipboard, "Clipboard"), (Tab::Machines, "Machines")] {
                     ui.selectable_value(&mut self.tab, t, name);
                 }
             });
@@ -504,6 +508,7 @@ impl Settings {
     fn kvm_tab(&mut self, ui: &mut egui::Ui) {
         match self.tab {
             Tab::Layout => self.layout(ui),
+            Tab::Machines => self.machines_tab(ui),
             Tab::Keys => {
                 const MAC: [&str; 3] = ["Control", "Option", "Command"];
                 egui::Grid::new("kvm_mods").num_columns(2).show(ui, |ui| {
@@ -529,6 +534,71 @@ impl Settings {
                 ui.label("Text, images (PNG) and files up to 8 MB.");
             }
         }
+    }
+
+    /// Linux machines heard on the network, and which of them the keyboard and mouse can switch to.
+    fn machines_tab(&mut self, ui: &mut egui::Ui) {
+        ui.label("Linux computers running ScreenBridge (like the Steam Deck) appear here on their own. Turn one on to move the keyboard and mouse to it with its hotkey; press the hotkey again, or Pause/Break, to come back.");
+        ui.add_space(6.0);
+        let now = config::unix_now();
+        let host = |a: &str| a.rsplit_once(':').map_or(a, |(h, _)| h).to_string();
+        // A machine saved by IP only (the old "deck" setting) takes its announced id; stored with the next Save.
+        kvm::adopt(&mut self.kvm.machines, &self.machines);
+        // One row per machine heard, then per saved one not heard (yet).
+        let mut rows: Vec<(Option<config::Machine>, Option<usize>)> = self
+            .machines
+            .iter()
+            .map(|m| (Some(m.clone()), self.kvm.machines.iter().position(|t| t.id == m.id || (t.id.is_empty() && host(&t.address) == m.ip))))
+            .collect();
+        for i in 0..self.kvm.machines.len() {
+            if !rows.iter().any(|r| r.1 == Some(i)) {
+                rows.push((None, Some(i)));
+            }
+        }
+        if rows.is_empty() {
+            ui.label("None found yet. Make sure ScreenBridge is running on the other computer and it is on this network.");
+            return;
+        }
+        egui::Grid::new("machines").num_columns(5).striped(true).show(ui, |ui| {
+            for h in ["Name", "Address", "Status", "Use", "Hotkey"] {
+                ui.strong(h);
+            }
+            ui.end_row();
+            let mut remove = None;
+            for (m, used) in rows {
+                let t = used.map(|i| self.kvm.machines[i].clone());
+                ui.label(m.as_ref().map_or_else(|| t.as_ref().unwrap().name.clone(), |m| m.name.clone()));
+                ui.label(m.as_ref().map_or_else(|| host(&t.as_ref().unwrap().address), |m| m.ip.clone()));
+                let online = m.as_ref().is_some_and(|m| now.saturating_sub(m.last_seen) <= 10);
+                let offers = m.as_ref().map(|m| [(m.input != 0, "keyboard and mouse"), (m.screen != 0, "screen")].iter().filter(|o| o.0).map(|o| o.1).collect::<Vec<_>>().join(", ")).unwrap_or_default();
+                ui.label(if online { "online" } else { "offline" }).on_hover_text(if offers.is_empty() { "Not heard on the network".to_string() } else { format!("Offers: {offers}") });
+                let mut on = used.is_some();
+                if ui.checkbox(&mut on, "").changed() {
+                    match (on, used, &m) {
+                        (true, None, Some(m)) => {
+                            let hotkey = if self.kvm.machines.is_empty() { "Ctrl+Shift+Alt+End".into() } else { String::new() };
+                            self.kvm.machines.push(kvm::Target { id: m.id.clone(), name: m.name.clone(), address: m.ip.clone(), hotkey });
+                        }
+                        (false, Some(i), _) => remove = Some(i),
+                        _ => {}
+                    }
+                }
+                match used {
+                    Some(i) => {
+                        ui.add(egui::TextEdit::singleline(&mut self.kvm.machines[i].hotkey).desired_width(160.0).hint_text("Ctrl+Shift+Alt+End"));
+                    }
+                    None => {
+                        ui.label("");
+                    }
+                }
+                ui.end_row();
+            }
+            if let Some(i) = remove {
+                self.kvm.machines.remove(i);
+            }
+        });
+        ui.add_space(6.0);
+        ui.label("Showing a machine's screen on a PC monitor comes in a later version.");
     }
 
     fn layout(&mut self, ui: &mut egui::Ui) {

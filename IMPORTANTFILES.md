@@ -38,7 +38,7 @@ Paths relative to the repo root (`~/Github/screenbridge` on the Mac, `D:\Github\
 | `src/kvm.rs` | KVM receiver (`/dev/uinput`) |
 | `src/share.rs`, `src/share.py` | Extra monitor for the Mac (portal + GStreamer, TCP 47813) |
 | Mac: `mac/Sources/KVM/Host.swift`, `mac/Sources/Display/Viewer.swift` | Mac drives the Deck, shows its extra monitor |
-| PC: `windows/src/kvm/{mod,hooks,net}.rs` (uncommitted) | PC drives the Deck (`deck`, `deck_hotkey` in the PC's `kvm.json`) |
+| PC: `windows/src/kvm/{mod,hooks,net}.rs`, `session.rs` (`discover`), `settings.rs` (Machines tab) | PC drives Linux machines: `machines` in the PC's `kvm.json`, announced ones in `machines.json` |
 | `~/.config/ScreenBridge/{config.json,kvm.json,share-token}` | Deck settings, allowed hosts, remembered portal answer |
 
 ## Docs

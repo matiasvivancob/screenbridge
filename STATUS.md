@@ -2,6 +2,12 @@
 
 Last updated: 2026-12-10. Update this whenever state changes.
 
+
+## 2026-12-10: Machines on the PC (uncommitted, on top of `unified` 38bdc02)
+- The tray app also listens for Linux "target" announcements on 47801 and keeps them by id in `machines.json` (name, IP, ports, last seen).
+- `kvm.json` `machines`: the Linux machines the PC's keyboard and mouse can switch to, each with its own hotkey. Settings → Machines lists what was heard (online = heard in the last 10 s) and turns them on. An old `deck`/`deck_hotkey` is moved into `machines` on load (as "Steam Deck", by IP until heard by id).
+- On connecting to a Linux machine the PC first sends `i <pc_id>` (its seat id). Builds, 20 PC tests pass; not tested against the Deck yet.
+
 ## Git state
 - Mac, branch `unified`: HEAD `ffa50c4` "Docs: record KVM toggles commits". Uncommitted: Mac → Deck (`KVM/Host.swift`, `Display/Viewer.swift`, edits in `Display/Screen.swift`, `KVM/KVM.swift`, `main.swift`, `softenc.c`, `build.sh`, `HIDHelper/main.cpp`) and these docs (2026-12-01). Awaiting owner review.
 - PC (`D:\Github\screenbridge`, branch `kvm-pc`): HEAD `2cdb740` "KVM: configurable iPad jump edge, mouse profile, raw-input fix". Untracked there: `docs/trailer-script.md`, `windows/bench-run.cmd`, `bench-run.vbs`. (`bench-run.*` are needed by the `sbrun` scheduled task.)

@@ -4,7 +4,7 @@ Four channels, all on the local network. Nothing here is encrypted: use it on ne
 
 | Channel | Transport | Direction | Port |
 |---|---|---|---|
-| Discovery | UDP broadcast | Mac → everyone | 47801 |
+| Discovery | UDP broadcast | Mac and Linux machines → everyone | 47801 |
 | Control | TCP, newline-delimited JSON | PC ⇄ Mac | 47800 (on the Mac) |
 | Video + per-display settings | UDP | Mac → PC (and PC → Mac replies on the same socket) | PC listens on 47810 + display id |
 | KVM: mouse, keyboard, clipboard, iPad | TCP, one text line per message | PC ⇄ Mac | 47812 (on the Mac) |
@@ -15,6 +15,17 @@ Every 2 seconds the Mac app broadcasts to `255.255.255.255:47801`:
 {"type":"announce","name":"Matías's MacBook Pro","port":47800,"version":1}
 ```
 The PC lists every Mac it heard from in the last 10 seconds. Users can also type an IP address (other subnets, VPNs).
+
+Linux machines (Steam Deck, Zorin) announce themselves the same way, with their own type so older PCs ignore them:
+```json
+{"type":"target","id":"<32 hex>","name":"steamdeck","offers":["input","screen"],"input":47812,"screen":47813,"version":1}
+```
+`input` is the KVM port (keyboard and mouse), `screen` the extra-monitor stream (TCP, H.264).
+
+### Who may connect to a Linux machine
+A sender may start its KVM or screen connection with `i <id>` (1–64 letters, digits or `-`). The first id a Linux
+machine hears becomes its **seat** and is saved in `kvm.json`; other ids are refused until `"seat"` is deleted and
+the app restarted. Senders without an id are accepted only from an IP in `kvm.json`'s `"hosts"`.
 
 ## Control (TCP 47800 on the Mac)
 One JSON object per line, UTF-8, at most 1 MiB per line. The PC connects once and **keeps the link up** with
