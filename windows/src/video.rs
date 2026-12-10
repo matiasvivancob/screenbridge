@@ -14,6 +14,7 @@ use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::Graphics::Gdi::HMONITOR;
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::core::*;
 
 /// A decoded picture: the decoder's sample keeps the texture alive.
@@ -23,6 +24,8 @@ pub struct Picture {
     sub: u32,
     pub w: u32,
     pub h: u32,
+    /// The `tag` of the access unit this picture came from (the frame id), matched by sample time.
+    pub tag: Option<u32>,
 }
 
 pub struct Decoder {
@@ -35,6 +38,8 @@ pub struct Decoder {
     sample: Option<IMFSample>,
     buf: Option<IMFMediaBuffer>,
     buf_cap: usize,
+    /// (sample time, tag) of inputs whose picture has not come out yet; a low-latency decoder keeps at most one.
+    tags: VecDeque<(i64, u32)>,
 }
 
 impl Decoder {
@@ -68,6 +73,8 @@ impl Decoder {
             }
             CoTaskMemFree(Some(acts as *const _));
 
+            // MF_LOW_LATENCY is the same GUID as CODECAPI_AVLowLatencyMode: one picture out per access unit, no
+            // reorder buffering. The probe's dec time (sample-time matched) shows if a decoder ignores it.
             mft.GetAttributes()?.SetUINT32(&MF_LOW_LATENCY, 1)?;
             let mut token = 0;
             let mut mgr = None;
@@ -83,7 +90,7 @@ impl Decoder {
             t.SetUINT64(&MF_MT_FRAME_SIZE, (1920u64 << 32) | 1080)?;
             t.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
             mft.SetInputType(0, &t, 0)?;
-            let mut d = Decoder { mft, _mgr: mgr, codec, size: (0, 0), t: 0, sample: None, buf: None, buf_cap: 0 };
+            let mut d = Decoder { mft, _mgr: mgr, codec, size: (0, 0), t: 0, sample: None, buf: None, buf_cap: 0, tags: VecDeque::new() };
             let _ = d.set_output(); // some decoders only offer output types after the first SPS
             d.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
             d.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
@@ -110,8 +117,9 @@ impl Decoder {
         }
     }
 
-    /// One complete access unit in (Annex-B), newest decoded picture out.
-    pub fn decode(&mut self, au: &[u8]) -> Result<Option<Picture>> {
+    /// One complete access unit in (Annex-B), newest decoded picture out. `tag` (the frame id) comes back on the
+    /// picture made from this access unit, even if the decoder returns it later.
+    pub fn decode(&mut self, au: &[u8], tag: u32) -> Result<Option<Picture>> {
         unsafe {
             if self.buf_cap < au.len() || self.buf.is_none() || self.sample.is_none() {
                 let cap = au.len().next_power_of_two().max(4096);
@@ -131,6 +139,10 @@ impl Decoder {
             let s = self.sample.as_ref().unwrap();
             s.SetSampleTime(self.t)?;
             s.SetSampleDuration(166_667)?;
+            if self.tags.len() >= 32 {
+                self.tags.pop_front();
+            }
+            self.tags.push_back((self.t, tag));
             self.t += 166_667;
             self.mft.ProcessInput(0, s, 0)?;
 
@@ -149,7 +161,12 @@ impl Decoder {
                             dx.GetResource(&ID3D11Texture2D::IID, &mut tex)?;
                             let tex = ID3D11Texture2D::from_raw(tex);
                             let sub = dx.GetSubresourceIndex()?;
-                            latest = Some(Picture { _sample: sample, tex, sub, w: self.size.0, h: self.size.1 });
+                            // Exact sample time if the decoder kept it, else input order (no reordering: B-frames are off).
+                            let tag = match sample.GetSampleTime().ok().and_then(|t| self.tags.iter().position(|&(pts, _)| pts == t)) {
+                                Some(i) => self.tags.drain(..=i).last().map(|(_, tag)| tag),
+                                None => self.tags.pop_front().map(|(_, tag)| tag),
+                            };
+                            latest = Some(Picture { _sample: sample, tex, sub, w: self.size.0, h: self.size.1, tag });
                         }
                     }
                     Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => self.set_output()?,
@@ -172,6 +189,10 @@ pub struct Gpu {
     cursor_code: (ID3DBlob, ID3DBlob),
     cursor_draw: Option<CursorDraw>,
     gpu_prio: i32,
+    /// DXGI_PRESENT_DO_NOT_WAIT turned out unsupported here: cursor-only presents block like video ones.
+    no_dont_wait: bool,
+    /// (present count, QPC right after Present returned) of recent video presents, for `scan_times`.
+    presents: VecDeque<(u32, i64)>,
 }
 
 pub struct Cursor<'a> {
@@ -376,7 +397,10 @@ impl Gpu {
                 Format: DXGI_FORMAT_B8G8R8A8_UNORM,
                 SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                BufferCount: 2,
+                // Three: when DWM composes (not fullscreen, or something overlaps), a sync-interval-0 present with two
+                // buffers waits for the next vblank because one is on screen and one queued; the third keeps the
+                // newest frame flowing without that wait. With independent flip + tearing it changes nothing.
+                BufferCount: 3,
                 Scaling: DXGI_SCALING_NONE,
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 AlphaMode: DXGI_ALPHA_MODE_IGNORE,
@@ -386,11 +410,14 @@ impl Gpu {
             let swap = factory.CreateSwapChainForHwnd(&device, hwnd, &desc, None, None)?;
             factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER)?;
             let cursor_code = (cursor_shader(s!("vs"), s!("vs_4_0"))?, cursor_shader(s!("ps"), s!("ps_4_0"))?);
-            Ok(Gpu { device, vdev, vctx, swap, tearing, size: (desc.Width, desc.Height), vp: None, cursor_code, cursor_draw: None, gpu_prio: 0 })
+            Ok(Gpu { device, vdev, vctx, swap, tearing, size: (desc.Width, desc.Height), vp: None, cursor_code, cursor_draw: None, gpu_prio: 0, no_dont_wait: false, presents: VecDeque::new() })
         }
     }
 
-    pub fn present(&mut self, pic: &Picture, size: (u32, u32), cursor: Option<Cursor<'_>>) -> Result<()> {
+    /// Draws `pic` (and the pointer) and presents it. With `try_only` (pointer-only updates) a present that would wait
+    /// for the display is skipped instead: returns Ok(false) and nothing changes on screen, so video is never held up
+    /// behind a pointer move.
+    pub fn present(&mut self, pic: &Picture, size: (u32, u32), cursor: Option<Cursor<'_>>, try_only: bool) -> Result<bool> {
         unsafe {
             let want_prio = crate::priority::gpu_priority();
             if want_prio != self.gpu_prio {
@@ -460,7 +487,70 @@ impl Gpu {
                 }
             }
             let flags = if self.tearing { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) };
-            self.swap.Present(0, flags).ok()
+            if try_only && !self.no_dont_wait {
+                let r = self.swap.Present(0, flags | DXGI_PRESENT_DO_NOT_WAIT);
+                if r == DXGI_ERROR_WAS_STILL_DRAWING {
+                    return Ok(false);
+                }
+                if r != DXGI_ERROR_INVALID_CALL {
+                    return r.ok().map(|_| true);
+                }
+                self.no_dont_wait = true; // flag refused: present normally from now on
+            }
+            self.swap.Present(0, flags).ok()?;
+            if !try_only {
+                let mut qpc = 0;
+                if let (Ok(n), Ok(())) = (self.swap.GetLastPresentCount(), QueryPerformanceCounter(&mut qpc)) {
+                    if self.presents.len() >= 16 {
+                        self.presents.pop_front();
+                    }
+                    self.presents.push_back((n, qpc));
+                }
+            }
+            Ok(true)
+        }
+    }
+
+    /// Bench only. For video presents that have reached the screen since the last call: µs from Present() returning
+    /// to the vblank that showed it (DXGI frame statistics). About a refresh when DWM composes; near zero or negative
+    /// with independent flip and tearing. Nothing if the driver gives no statistics for this window.
+    pub fn scan_times(&mut self, mut f: impl FnMut(i64)) {
+        unsafe {
+            let mut st = DXGI_FRAME_STATISTICS::default();
+            if self.presents.is_empty() || self.swap.GetFrameStatistics(&mut st).is_err() || st.SyncQPCTime == 0 {
+                return;
+            }
+            let mut freq = 0;
+            if QueryPerformanceFrequency(&mut freq).is_err() || freq == 0 {
+                return;
+            }
+            while let Some(&(n, qpc)) = self.presents.front() {
+                if (st.PresentCount.wrapping_sub(n) as i32) < 0 {
+                    break; // not on screen yet
+                }
+                self.presents.pop_front();
+                if n == st.PresentCount {
+                    f((st.SyncQPCTime - qpc) * 1_000_000 / freq);
+                }
+            }
+        }
+    }
+
+    /// Bench only: how DWM shows this swapchain right now, from IDXGISwapChainMedia (advisory; PresentMon is the
+    /// authority): "composed" (DWM copies it: adds up to a refresh), "overlay" (hardware plane/independent flip),
+    /// "none", "failure", or empty if unavailable.
+    pub fn composition_mode(&self) -> &'static str {
+        unsafe {
+            let mut st = DXGI_FRAME_STATISTICS_MEDIA::default();
+            match self.swap.cast::<IDXGISwapChainMedia>().and_then(|m| m.GetFrameStatisticsMedia(&mut st)) {
+                Ok(()) => match st.CompositionMode {
+                    DXGI_FRAME_PRESENTATION_MODE_COMPOSED => "composed",
+                    DXGI_FRAME_PRESENTATION_MODE_OVERLAY => "overlay",
+                    DXGI_FRAME_PRESENTATION_MODE_NONE => "none",
+                    _ => "failure",
+                },
+                Err(_) => "",
+            }
         }
     }
 }

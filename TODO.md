@@ -47,6 +47,9 @@ Ordered roughly by value. Tick or delete items as they finish and mirror the res
 
 - [ ] Low-latency RC: PC default is now `false` (2026-11-26, new configs only) and Mac pref `enc.llrc` overrides. Left: set the existing PC `config.json` to false or drop the option.
 - [ ] Measure PC decode/present latency per display; consider removing the 6 ms `MovePacer`.
+- [ ] Build and run the Mac sender changes of 2026-12-10 (probe, pacing, `cap.inactive`, `enc.refine`, `enc.delay0`); A/B each pref with the `latency display N` lines.
+- [ ] Loss recovery without keyframes: VideoToolbox long-term references (`EnableLTR`, PC acks frames) so a lost frame costs a small P-frame, not a 200-400 KB IDR.
+- [ ] Gigabit USB-C Ethernet adapter on the Mac: on 100 Mbit/s every 100 KB frame takes ~8 ms on the wire.
 
 ## Cleanup and docs
 - [x] Update docs for the unified KVM, the helper, the iPad trip (`E`/`X`) and the port clash (2026-11-26), and the PC `kvm.rs` header.

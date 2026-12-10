@@ -26,6 +26,7 @@ Paths relative to the repo root (`~/Github/screenbridge` on the Mac, `D:\Github\
 |---|---|
 | `src/kvm.rs` | **Core.** Low-level mouse/keyboard hooks, park/delta, edge entry/return, `ipad_push` trip, media keys, clipboard, reconnect |
 | `src/viewer.rs` | Video window per Mac display, frame stats (writes `bench.csv` when `bench.txt` exists) |
+| `src/probe.rs` | Latency probe (`T` replies to the Mac's `0x03`) and the `video,` rows of `bench.csv`; shared with Linux |
 | `src/session.rs`, `src/video.rs` | Link/session handling and decode |
 | `src/config.rs`, `src/settings.rs`, `src/tray.rs` | Config dir, egui settings, tray |
 | `bench-run.cmd` / `bench-run.vbs` | Launched by scheduled task `sbrun`; keep |

@@ -4,6 +4,7 @@
 
 use crate::config::{Monitor, RECT};
 use crate::cursor::{self, CursorImage, CursorState, CursorStore};
+use crate::probe;
 use crate::video;
 use sdl3_sys::everything::*;
 use std::collections::{BTreeMap, HashMap};
@@ -134,21 +135,25 @@ fn scan_monitors() {
 struct Shared {
     next: Mutex<Next>,
     present_us: AtomicU64,
+    /// (frame id, when SDL_RenderPresent returned) for the latency probe; drained by the network thread.
+    presented: Mutex<Vec<(u32, Instant)>>,
 }
 
 #[derive(Default)]
 struct Next {
     pic: Option<video::Picture>, // newest only: a picture the window hasn't taken yet is replaced
+    tag: Option<u32>,            // frame id of `pic`
     sprite: Option<Sprite>,
     title: Option<String>,
     dirty: bool,
 }
 
 impl Shared {
-    fn show(&self, pic: Option<video::Picture>, sprite: Option<Sprite>) {
+    fn show(&self, pic: Option<(video::Picture, u32)>, sprite: Option<Sprite>) {
         let mut n = self.next.lock().unwrap();
-        if pic.is_some() {
-            n.pic = pic;
+        if let Some((pic, tag)) = pic {
+            n.pic = Some(pic);
+            n.tag = Some(tag);
         }
         n.sprite = sprite;
         n.dirty = true;
@@ -245,8 +250,9 @@ impl View {
             if dirty {
                 self.sprite = n.sprite.take(); // otherwise keep drawing the pointer already shown
             }
-            (n.pic.take(), n.title.take())
+            (n.pic.take().zip(n.tag.take()), n.title.take())
         };
+        let (pic, tag) = pic.unzip();
         let t = Instant::now();
         unsafe {
             if let Some(title) = title {
@@ -293,6 +299,12 @@ impl View {
                 }
             }
             SDL_RenderPresent(self.ren);
+        }
+        if let Some(tag) = tag {
+            let mut p = self.shared.presented.lock().unwrap();
+            if p.len() < 64 {
+                p.push((tag, Instant::now()));
+            }
         }
         self.shared.present_us.store(t.elapsed().as_micros() as u64, Ordering::Relaxed);
     }
@@ -453,6 +465,7 @@ fn receive(sock: UdpSocket, shared: Arc<Shared>, title: String, cmds: mpsc::Rece
     let mut last_present = Instant::now();
 
     sock.set_read_timeout(Some(Duration::from_millis(10))).unwrap();
+    let mut read_timeout = Duration::from_millis(10);
     // Keyframe bursts are hundreds of packets back to back; the default 208 KB buffer drops them.
     // Linux caps this at net.core.rmem_max.
     unsafe extern "C" {
@@ -469,6 +482,7 @@ fn receive(sock: UdpSocket, shared: Arc<Shared>, title: String, cmds: mpsc::Rece
     let mut last_req = Instant::now() - Duration::from_secs(1);
     let (mut frames, mut bytes, mut dec_time, mut stat_t) = (0u32, 0usize, Duration::ZERO, Instant::now());
     let mut lost = 0u32;
+    let mut probe = probe::Probe::new();
     let mut status = String::from("waiting for the Mac…");
     let mut mac = String::new();
     set_title(&status);
@@ -493,6 +507,7 @@ fn receive(sock: UdpSocket, shared: Arc<Shared>, title: String, cmds: mpsc::Rece
             match sock.recv_from(&mut buf) {
                 Ok((n, from)) if n > HDR && n <= MAX_DATAGRAM && peer_ip.is_none_or(|ip| ip == from.ip()) => {
                     worked = Instant::now();
+                    let at = worked;
                     if peer != Some(from) {
                         settings_sent = None; // new sender (or restarted): send our settings right away
                     }
@@ -511,6 +526,13 @@ fn receive(sock: UdpSocket, shared: Arc<Shared>, title: String, cmds: mpsc::Rece
                             0x02 => {
                                 if let Some(state) = cursor::parse_state(&buf[HDR..n]) {
                                     cursor_dirty |= cursor.update(state, Instant::now());
+                                }
+                            }
+                            0x03 => {
+                                if let Some((cap, enc)) = probe::parse_mac(&buf[HDR..n])
+                                    && let Some(t) = probe.mac(id, cap, enc, at)
+                                {
+                                    let _ = sock.send_to(t.as_bytes(), from);
                                 }
                             }
                             _ => {}
@@ -540,7 +562,8 @@ fn receive(sock: UdpSocket, shared: Arc<Shared>, title: String, cmds: mpsc::Rece
                             need_key = true; // previous frame never completed
                             lost += 1;
                         }
-                        cur = Some(Frame { id, flags: buf[8], chunks: vec![Vec::new(); count], got: 0, started: Instant::now() });
+                        cur = Some(Frame { id, flags: buf[8], chunks: vec![Vec::new(); count], got: 0, started: at });
+                        probe.first(id, at);
                     }
                     let f = cur.as_mut().unwrap();
                     if f.chunks.len() != count || !f.chunks[idx].is_empty() {
@@ -556,6 +579,7 @@ fn receive(sock: UdpSocket, shared: Arc<Shared>, title: String, cmds: mpsc::Rece
                         }
                         last_done = Some(f.id);
                         let (key, codec) = (f.flags & 1 != 0, (f.flags >> 1) & 7);
+                        probe.complete(f.id, at, key);
                         if key {
                             need_key = false;
                             if dec.as_ref().is_none_or(|d| d.codec != codec) {
@@ -573,10 +597,12 @@ fn receive(sock: UdpSocket, shared: Arc<Shared>, title: String, cmds: mpsc::Rece
                             match d.decode(&f.chunks.concat()) {
                                 Ok(Some(pic)) => {
                                     dec_time += t.elapsed();
+                                    // decode.c is low-delay and single-threaded: the picture is this access unit's.
+                                    probe.decoded(Some(f.id), Instant::now());
                                     cursor.resolve(&cursors);
                                     let sprite = cursor.drawing(cursor_overlay, Instant::now());
                                     cursor_drawn = sprite.is_some();
-                                    shared.show(Some(pic), sprite);
+                                    shared.show(Some((pic, f.id)), sprite);
                                     cursor_dirty = false;
                                     last_present = Instant::now();
                                     frames += 1;
@@ -626,8 +652,17 @@ fn receive(sock: UdpSocket, shared: Arc<Shared>, title: String, cmds: mpsc::Rece
         } else {
             Duration::from_millis(10)
         };
-        let _ = sock.set_read_timeout(Some(timeout));
+        if timeout != read_timeout {
+            // one setsockopt per change, not per datagram (thousands per second at 30 Mbps)
+            let _ = sock.set_read_timeout(Some(timeout));
+            read_timeout = timeout;
+        }
         if let Some(p) = peer {
+            for (id, at) in std::mem::take(&mut *shared.presented.lock().unwrap()) {
+                if let Some(t) = probe.presented(Some(id), at) {
+                    let _ = sock.send_to(t.as_bytes(), p);
+                }
+            }
             if settings_sent.is_none_or(|t| t.elapsed() > Duration::from_secs(2)) {
                 for s in settings.values() {
                     let _ = sock.send_to(s, p);

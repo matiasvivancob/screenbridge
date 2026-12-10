@@ -45,6 +45,16 @@ Decisions worth knowing:
 - **Watchdog.** No message from the PC for 6 s ends the session and the virtual displays go away with the objects.
 - **Virtual display identity** uses a serial hashed (FNV-1a) from the PC monitor's stable device path, so macOS remembers each monitor's arrangement whatever slot it uses (slot-based for PCs that send no key).
 - **Minimized viewers** send `V0`; the Mac drops that display's capture to 1 fps and skips encoding until `V1`.
+- **Latency probe.** Every frame is followed by a `0x03` packet with its capture/encode times; a PC that answers `T…`
+  gets a per-second `latency display N` line in the Mac log (encode, network, PC reassembly/decode/present, end to end).
+- **Pacing.** Video datagrams of all displays share one pacer at 95% of the Mac adapter's link speed (USB 10/100 dongle:
+  95 Mbit/s), with 2 ms of queue allowed, so small frames never wait and keyframe bursts can't overflow the adapter.
+  Video is marked as interactive video (DSCP AF41 + macOS service class) to go ahead of bulk uploads.
+- **Inactive displays** (pointer away for 3 s) capture at 30 fps (pref `cap.inactive`, 0 = off); full rate returns within
+  100 ms of the pointer coming back. Same encoder, no keyframe.
+- **Still-picture refinement.** After 4+ frames of motion and 300 ms of stillness the last picture is encoded twice more
+  (pref `enc.refine`), so a screen that stops after a scroll doesn't keep the coarse motion-quality frame forever.
+- **Encoder:** no periodic keyframes, `MaxFrameDelayCount` 0 (pref `enc.delay0`), power efficiency off.
 
 ## PC (`windows/src`)
 

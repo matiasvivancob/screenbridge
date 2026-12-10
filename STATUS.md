@@ -12,6 +12,14 @@ Last updated: 2026-12-10. Update this whenever state changes.
 - machines.json: one entry per machine. An entry not heard for 30 s while another with its name or IP was is dropped as an old id of it (`config::merge_machines`), and `linux_client`, `blank_screen` and kvm.json `machines` move to the newer id. Linux on a Steam Deck (DMI Jupiter/Galileo) announces itself as "Steam Deck". Linux makes its id from /etc/machine-id (hashed) when config.json has none: brellias-server's config.json kept no pc_id (save() never landed; cause unknown, not permissions), so it announced a new id at each start.
 - share.py: the portal's host Registry is optional (xdg-desktop-portal < 1.19, Zorin 18/Ubuntu 24.04, lacks it; sharing from the server failed on it).
 - Built and run on the PC from D:\sb-flow (21/21 tests). Not yet tried end to end by the owner. Screen sharing on GNOME (Zorin) unverified (share.py's resize uses kscreen-doctor, KDE only).
+## 2026-12-10: Mac video sender: latency probe, pacing, inactive-display cap (0.3.0-beta.4; compiled on the Mac, not yet run)
+- Written in a Linux container; compiles clean on the Mac (2026-12-10, `mac/build.sh` in a scratch clone). Not yet run: check the log first.
+- Latency probe (`0x03` + PC reply `T…`, docs/PROTOCOL.md "Latency probe"): per-second `latency display N` log lines replace `timing display N`. Network/PC columns need the matching PC build.
+- `Screen.swift`: chunk 1400 (was 1200); video marked DSCP AF41 + service class VI; global `Pacer` at 95% of the adapter's link speed (`net.pace`); Mac-side drops counted; displays the pointer left 3 s ago capture at 30 fps (`cap.inactive`); two refinement re-encodes after motion stops (`enc.refine`); frames macOS marks unchanged are skipped when the cursor overlay is on; VT `MaxFrameDelayCount` 0 (`enc.delay0`), `MaxKeyFrameInterval` 1e6, `MaximizePowerEfficiency` off; AVCC→Annex-B in place.
+- Expected (estimates, unmeasured): fewer Mac-side drops and keyframe loops on the 100 Mbit dongle; on that link frame size sets a floor of ~8 ms per 100 KB (`rx` column), which only a gigabit adapter removes.
+## 2026-12-10: bandwidth/latency benchmark + Linux stream tweaks (0.3.0-beta.4; Linux changes not yet run on the Deck)
+- `tools/bench/`: reproducible clips, x265/x264 baselines, a tile-codec prototype and a latency budget; results and verdicts in `tools/bench/RESULTS.md` (x265 is a stand-in for VideoToolbox). Main findings: 3 displays x 30 Mbps saturate the 100 Mbit dongle; a large frame takes 11-18 ms on it (1-2 ms on gigabit); "5x faster" is impossible at 60 Hz; lower resolution/fps don't help desktop content.
+- Linux extra monitor (`share.rs`, `share.py`): TCP_NOTSENT_LOWAT 128 KB on the video socket (a slow link now drops frames at the source instead of queueing seconds of video; checked with a loopback test), vah264enc `cpb-size` 0.5 s (was 2 s), `key-int-max` 1024 (was 240, a keyframe burst every 4 s), `target-usage=7` (fastest). Linux viewer: no setsockopt per datagram. `cargo check`/`cargo test` pass in a container; nothing run on the Deck.
 
 ## 2026-12-10: host/client flow and main window on the PC (uncommitted, on top of the Machines work)
 - Nothing connects at startup: `auto_connect` is gone from `config.json` and KVM sharing is a runtime flag (`kvm.json` `enabled` is no longer read or written).
@@ -24,6 +32,11 @@ Last updated: 2026-12-10. Update this whenever state changes.
 - The tray app also listens for Linux "target" announcements on 47801 and keeps them by id in `machines.json` (name, IP, ports, last seen).
 - `kvm.json` `machines`: the Linux machines the PC's keyboard and mouse can switch to, each with its own hotkey. Settings → Machines lists what was heard (online = heard in the last 10 s) and turns them on. An old `deck`/`deck_hotkey` is moved into `machines` on load (as "Steam Deck", by IP until heard by id).
 - On connecting to a Linux machine the PC first sends `i <pc_id>` (its seat id). Builds, 20 PC tests pass; not tested against the Deck yet.
+
+## 2026-12-10: PC receiver latency probe and stability (0.3.0-beta.4; type-checked only, not yet run)
+- Probe: the viewer answers the Mac's per-frame `0x03` packet with `T<id> <cap> <enc> <rx_us> <dec_us> <pres_us>` (docs/PROTOCOL.md). Linux viewer answers too. Decoded pictures are matched to their frame by MF sample time.
+- `bench.txt` now also writes `video,` rows (per display per second: counts, drops, keyframes, `K` requests, stalls, p50/p95/max of receive/decode/present/total, arrival interval, present cadence, present→screen from DXGI frame statistics, DWM composition mode).
+- Changes: swapchain 3 buffers; pointer-only presents use DXGI_PRESENT_DO_NOT_WAIT (skipped and retried 1 ms later instead of blocking video); frame deadline counts from the last chunk received (big keyframes on the 100 Mbit link are no longer abandoned while still arriving); `K` not repeated while a keyframe is arriving and backs off 200/400/800 ms; decoder creation no longer trips the 80 ms stall flush.
 
 ## Git state
 - Mac, branch `unified`: HEAD `ffa50c4` "Docs: record KVM toggles commits". Uncommitted: Mac → Deck (`KVM/Host.swift`, `Display/Viewer.swift`, edits in `Display/Screen.swift`, `KVM/KVM.swift`, `main.swift`, `softenc.c`, `build.sh`, `HIDHelper/main.cpp`) and these docs (2026-12-01). Awaiting owner review.

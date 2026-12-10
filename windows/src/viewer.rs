@@ -4,6 +4,7 @@
 //! loop on their own threads, so several can run in one process. Wire format: docs/PROTOCOL.md.
 
 use crate::cursor::{self, CursorImage, CursorState, CursorStore};
+use crate::probe::{self, Probe};
 use crate::video;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
@@ -207,7 +208,9 @@ struct FrameBuffer {
     got: usize,
     chunk_size: usize,
     last_len: usize,
-    started: Instant,
+    /// When the last new chunk arrived: the deadline counts from here, so a big keyframe that is still arriving on a
+    /// busy link is not thrown away (and re-requested, making the link busier).
+    progress: Instant,
     data: Vec<u8>,
     seen: Vec<bool>,
     last_tmp: Vec<u8>,
@@ -223,14 +226,14 @@ impl FrameBuffer {
             got: 0,
             chunk_size: 0,
             last_len: 0,
-            started: Instant::now(),
+            progress: Instant::now(),
             data: Vec::new(),
             seen: Vec::new(),
             last_tmp: Vec::new(),
         }
     }
 
-    fn reset(&mut self, id: u32, flags: u8, count: usize) {
+    fn reset(&mut self, id: u32, flags: u8, count: usize, at: Instant) {
         self.active = true;
         self.id = id;
         self.flags = flags;
@@ -238,7 +241,7 @@ impl FrameBuffer {
         self.got = 0;
         self.chunk_size = 0;
         self.last_len = 0;
-        self.started = Instant::now();
+        self.progress = at;
         self.seen.clear();
         self.seen.resize(count, false);
         self.last_tmp.clear();
@@ -250,6 +253,7 @@ impl FrameBuffer {
         }
         self.seen[idx] = true;
         self.got += 1;
+        self.progress = Instant::now();
         if idx + 1 < self.count {
             if self.chunk_size == 0 {
                 self.chunk_size = payload.len();
@@ -350,7 +354,7 @@ impl CursorView {
 const MAX_DATAGRAM: usize = HDR + 1500;
 /// Most chunks one frame may have (~9.8 MB): far above any real keyframe, far below memory exhaustion.
 const MAX_CHUNKS: usize = 8192;
-/// A frame that has not completed this long after its first chunk is abandoned.
+/// A frame that has received no new chunk for this long is abandoned.
 const FRAME_DEADLINE: Duration = Duration::from_millis(100);
 /// If handling one datagram takes longer than this, the socket buffer holds stale video: drop it and resync.
 const STALL: Duration = Duration::from_millis(80);
@@ -404,6 +408,9 @@ fn receive(sock: UdpSocket, hwnd: isize, title: String, size: Arc<AtomicU64>, cm
     let mut settings: BTreeMap<u8, Vec<u8>> = BTreeMap::new(); // menu choices, replayed if the sender restarts
     let mut settings_sent: Option<Instant> = None; // settings ride on UDP with no ack, so they are repeated every 2 s
     let mut last_req = Instant::now() - Duration::from_secs(1);
+    let mut key_tries = 0u32;
+    let mut probe = Probe::new();
+    probe.set_bench(crate::config::dir().join("bench.txt").exists());
     let (mut frames, mut bytes, mut dec_time, mut stat_t) = (0u32, 0usize, Duration::ZERO, Instant::now());
     let (mut present_time, mut lost) = (Duration::ZERO, 0u32);
     let mut status = String::from("waiting for the Mac…");
@@ -416,6 +423,7 @@ fn receive(sock: UdpSocket, hwnd: isize, title: String, size: Arc<AtomicU64>, cm
         for c in cmds.try_iter() {
             if c == b"K" {
                 need_key = true;
+                key_tries = 0;
                 last_req = Instant::now() - Duration::from_secs(1);
             } else if let Some(&key) = c.first() {
                 if key == b'P' {
@@ -427,11 +435,17 @@ fn receive(sock: UdpSocket, hwnd: isize, title: String, size: Arc<AtomicU64>, cm
             }
         }
         if !cursor_overlay && cursor_drawn && !rebuild_gpu && let Some(p) = &last {
-            drawn = size();
-            rebuild_gpu = gpu.present(p, drawn, None).is_err();
-            cursor_drawn = false;
-            cursor_dirty = false;
-            last_present = Instant::now();
+            match gpu.present(p, size(), None, true) {
+                Ok(true) => {
+                    drawn = size();
+                    cursor_drawn = false;
+                    cursor_dirty = false;
+                    last_present = Instant::now();
+                    probe.cursor_present(false);
+                }
+                Ok(false) => probe.cursor_present(true), // retried on the next pass
+                Err(_) => rebuild_gpu = true,
+            }
         }
         let mut worked = Instant::now();
         // Side channels and rejected packets must still run the timers and settings below.
@@ -439,11 +453,13 @@ fn receive(sock: UdpSocket, hwnd: isize, title: String, size: Arc<AtomicU64>, cm
             match sock.recv_from(&mut buf) {
                 Ok((n, from)) if n > HDR && n <= MAX_DATAGRAM && peer_ip.is_none_or(|ip| ip == from.ip()) => {
                     worked = Instant::now();
+                    let at = worked;
                     if peer != Some(from) {
                         settings_sent = None; // new sender (or restarted): send our settings right away
                     }
                     peer = Some(from);
                     bytes += n;
+                    probe.bytes(n);
                     let id = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]);
                     let idx = u16::from_be_bytes([buf[4], buf[5]]) as usize;
                     let count = u16::from_be_bytes([buf[6], buf[7]]) as usize;
@@ -457,6 +473,13 @@ fn receive(sock: UdpSocket, hwnd: isize, title: String, size: Arc<AtomicU64>, cm
                             0x02 => {
                                 if let Some(state) = cursor::parse_state(&buf[HDR..n]) {
                                     cursor_dirty |= cursor.update(state, Instant::now());
+                                }
+                            }
+                            0x03 => {
+                                if let Some((cap, enc)) = probe::parse_mac(&buf[HDR..n])
+                                    && let Some(t) = probe.mac(id, cap, enc, at)
+                                {
+                                    let _ = sock.send_to(t.as_bytes(), from);
                                 }
                             }
                             _ => {}
@@ -485,8 +508,10 @@ fn receive(sock: UdpSocket, hwnd: isize, title: String, size: Arc<AtomicU64>, cm
                         if cur.active {
                             need_key = true; // previous frame never completed
                             lost += 1;
+                            probe.dropped();
                         }
-                        cur.reset(id, buf[8], count);
+                        cur.reset(id, buf[8], count, at);
+                        probe.first(id, at);
                     }
                     if cur.count != count || !cur.push(idx, &buf[HDR..n]) {
                         break 'packet;
@@ -501,8 +526,10 @@ fn receive(sock: UdpSocket, hwnd: isize, title: String, size: Arc<AtomicU64>, cm
                         }
                         last_done = Some(fid);
                         let (key, codec) = (fflags & 1 != 0, (fflags >> 1) & 7);
+                        probe.complete(fid, at, key);
                         if key {
                             need_key = false;
+                            key_tries = 0;
                             if dec.as_ref().is_none_or(|d| d.codec != codec) {
                                 dec = match video::Decoder::new(&gpu.device, codec) {
                                     Ok(d) => Some(d),
@@ -511,30 +538,43 @@ fn receive(sock: UdpSocket, hwnd: isize, title: String, size: Arc<AtomicU64>, cm
                                         None
                                     }
                                 };
+                                // Creating a decoder can take longer than STALL; that is not stale video to throw away.
+                                worked = Instant::now();
                             }
+                        }
+                        if need_key || dec.is_none() {
+                            probe.dropped(); // complete, but undecodable until the next keyframe
                         }
                         if let (false, Some(d)) = (need_key, dec.as_mut()) {
                             let t = Instant::now();
-                            match d.decode(au) {
+                            match d.decode(au, fid) {
                                 Ok(Some(pic)) => {
-                                    dec_time += t.elapsed();
+                                    let decoded = Instant::now();
+                                    dec_time += decoded - t;
+                                    probe.decoded(pic.tag, decoded);
                                     drawn = size();
-                                    let t = Instant::now();
                                     cursor.resolve(&cursors);
-                                    let sprite = cursor.drawing(cursor_overlay, Instant::now());
+                                    let sprite = cursor.drawing(cursor_overlay, decoded);
                                     cursor_drawn = sprite.is_some();
-                                    if gpu.present(&pic, drawn, sprite).is_err() {
+                                    if probe.bench() {
+                                        gpu.scan_times(|us| probe.scan(us));
+                                    }
+                                    if gpu.present(&pic, drawn, sprite, false).is_err() {
                                         rebuild_gpu = true; // device removed/reset, or a resize failed
                                     }
                                     cursor_dirty = false;
                                     last_present = Instant::now();
-                                    present_time += t.elapsed();
+                                    present_time += last_present - decoded;
+                                    if !rebuild_gpu && let Some(t) = probe.presented(pic.tag, last_present) {
+                                        let _ = sock.send_to(t.as_bytes(), from);
+                                    }
                                     last = Some(pic);
                                     frames += 1;
                                 }
                                 Ok(None) => {}
                                 Err(e) => {
                                     need_key = true;
+                                    probe.dropped();
                                     // Kept in the title (the "decoder error" prefix survives the once-a-second refresh).
                                     status = format!("decoder error: {e}");
                                 }
@@ -547,10 +587,11 @@ fn receive(sock: UdpSocket, hwnd: isize, title: String, size: Arc<AtomicU64>, cm
             }
         }
         // Checked on every pass, not only when idle: a stream of unrelated packets must not keep a stale frame alive.
-        if cur.active && cur.started.elapsed() > FRAME_DEADLINE {
+        if cur.active && cur.progress.elapsed() > FRAME_DEADLINE {
             cur.active = false;
             need_key = true;
             lost += 1;
+            probe.dropped();
         }
         // A stall (GPU hiccup, window drag) leaves seconds of old video in the socket buffer; decoding it all would
         // show the past. Throw it away and resync on the next keyframe.
@@ -558,9 +599,13 @@ fn receive(sock: UdpSocket, hwnd: isize, title: String, size: Arc<AtomicU64>, cm
             let _ = sock.set_nonblocking(true);
             while sock.recv_from(&mut buf).is_ok() {}
             let _ = sock.set_nonblocking(false);
+            if cur.active {
+                probe.dropped();
+            }
             cur.active = false;
             need_key = true;
             lost += 1;
+            probe.stall();
         }
         cursor_dirty |= cursor.resolve(&cursors);
         cursor_dirty |= cursor.drawing(cursor_overlay, Instant::now()).is_some() != cursor_drawn;
@@ -568,14 +613,27 @@ fn receive(sock: UdpSocket, hwnd: isize, title: String, size: Arc<AtomicU64>, cm
             cursor_dirty = false;
         }
         // Cursor-only updates reuse the decoded picture; coalesce until the next allowed present.
+        // Pointer-only presents never wait for the display (try_only): a skipped one is retried 1 ms later.
         if !rebuild_gpu && (size() != drawn || (cursor_dirty && last_present.elapsed() >= Duration::from_millis(3))) {
-            drawn = size();
             if let Some(p) = &last {
                 let sprite = cursor.drawing(cursor_overlay, Instant::now());
-                cursor_drawn = sprite.is_some();
-                rebuild_gpu = gpu.present(p, drawn, sprite).is_err();
-                cursor_dirty = false;
-                last_present = Instant::now();
+                let shown = sprite.is_some();
+                match gpu.present(p, size(), sprite, true) {
+                    Ok(true) => {
+                        drawn = size();
+                        cursor_drawn = shown;
+                        cursor_dirty = false;
+                        last_present = Instant::now();
+                        probe.cursor_present(false);
+                    }
+                    Ok(false) => {
+                        last_present = Instant::now() - Duration::from_millis(2);
+                        probe.cursor_present(true);
+                    }
+                    Err(_) => rebuild_gpu = true,
+                }
+            } else {
+                drawn = size();
             }
         }
         if rebuild_gpu {
@@ -611,9 +669,14 @@ fn receive(sock: UdpSocket, hwnd: isize, title: String, size: Arc<AtomicU64>, cm
                 }
                 settings_sent = Some(Instant::now());
             }
-            if need_key && last_req.elapsed() > Duration::from_millis(200) {
+            // Each keyframe is a burst of hundreds of packets on a link the three displays share, so: none while a
+            // keyframe is still arriving, and 200, 400, then every 800 ms while one is missing.
+            let key_arriving = cur.active && cur.flags & 1 != 0;
+            if need_key && !key_arriving && last_req.elapsed() > Duration::from_millis(200 << key_tries.min(2)) {
                 let _ = sock.send_to(b"K", p);
                 last_req = Instant::now();
+                key_tries += 1;
+                probe.key_request();
             }
         }
         if stat_t.elapsed() >= Duration::from_secs(1) {
@@ -634,11 +697,26 @@ fn receive(sock: UdpSocket, hwnd: isize, title: String, size: Arc<AtomicU64>, cm
             if std::env::var_os("SB_VERBOSE").is_some() {
                 println!("{title}: {status}");
             }
-            // Benchmark: with a bench.txt in the settings folder, keep every statistics line.
-            if frames > 0 && crate::config::dir().join("bench.txt").exists() {
+            // Benchmark: with a bench.txt in the settings folder, keep every statistics line plus a `video,` row
+            // (probe::Probe::HEADER names its columns; the header is written when the file is new).
+            let bench = crate::config::dir().join("bench.txt").exists();
+            let mode = if probe.bench() { gpu.composition_mode() } else { "" };
+            let row = probe.second(&title, mode);
+            probe.set_bench(bench);
+            if bench && (frames > 0 || row.is_some()) {
                 use std::io::Write;
-                if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(crate::config::dir().join("bench.csv")) {
-                    let _ = writeln!(f, "{title}|{status}");
+                let path = crate::config::dir().join("bench.csv");
+                let new = !path.exists();
+                if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+                    if new {
+                        let _ = writeln!(f, "{}", Probe::HEADER);
+                    }
+                    if frames > 0 {
+                        let _ = writeln!(f, "{title}|{status}");
+                    }
+                    if let Some(row) = row {
+                        let _ = writeln!(f, "{row}");
+                    }
                 }
             }
             set_title(&status);
@@ -753,9 +831,9 @@ fn receive_tcp(addr: SocketAddr, blank: bool, hwnd: isize, title: String, size: 
                         }
                         au.extend_from_slice(&sc);
                         au.extend_from_slice(nal);
-                        if let Ok(Some(pic)) = d.decode(&au) {
+                        if let Ok(Some(pic)) = d.decode(&au, 0) {
                             drawn = size();
-                            if gpu.present(&pic, drawn, None).is_err() {
+                            if gpu.present(&pic, drawn, None, false).is_err() {
                                 let Some(g) = gpu_new() else { break 'conn "closed".into() };
                                 gpu = g;
                                 dec = None; // tied to the old device; the next keyframe brings it back
@@ -772,7 +850,7 @@ fn receive_tcp(addr: SocketAddr, blank: bool, hwnd: isize, title: String, size: 
                 && let Some(p) = &last
             {
                 drawn = size();
-                let _ = gpu.present(p, drawn, None);
+                let _ = gpu.present(p, drawn, None, false);
             }
             if stat_t.elapsed() >= Duration::from_secs(1) {
                 let secs = stat_t.elapsed().as_secs_f64();

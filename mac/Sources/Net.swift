@@ -36,6 +36,33 @@ enum Net {
         return out
     }
 
+    /// Link speed in bit/s of the adapter a connected socket sends through (0 if unknown), e.g. 100 Mbit/s for a USB 10/100 dongle.
+    static func linkSpeed(of fd: Int32) -> UInt64 {
+        var local = sockaddr_in()
+        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let r = withUnsafeMutablePointer(to: &local) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(fd, $0, &len) } }
+        guard r == 0 else { return 0 }
+        var head: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&head) == 0 else { return 0 }
+        defer { freeifaddrs(head) }
+        var name: String?
+        var p = head
+        while let i = p?.pointee, name == nil {
+            p = i.ifa_next
+            if let a = i.ifa_addr, a.pointee.sa_family == sa_family_t(AF_INET),
+               UnsafeRawPointer(a).load(as: sockaddr_in.self).sin_addr.s_addr == local.sin_addr.s_addr { name = String(cString: i.ifa_name) }
+        }
+        guard let name else { return 0 }
+        p = head
+        while let i = p?.pointee {
+            p = i.ifa_next
+            if let a = i.ifa_addr, a.pointee.sa_family == sa_family_t(AF_LINK), String(cString: i.ifa_name) == name, let d = i.ifa_data {
+                return UInt64(d.assumingMemoryBound(to: if_data.self).pointee.ifi_baudrate)
+            }
+        }
+        return 0
+    }
+
     /// Pins `fd` to the chosen interface (no-op for "automatic", or when that interface is gone).
     static func bind(_ fd: Int32) {
         let n = selected

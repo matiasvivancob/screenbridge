@@ -64,8 +64,9 @@ replaces the first only after the Mac has approved it.
 - A display's identity on the Mac is its serial: FNV-1a of the PC monitor's `key` (stable device path, sent in `layout`/`add` with `label`, the EDID model name), product 0x1000. So each physical monitor keeps its arrangement whatever slot it uses. A PC that sends no `key` gets the old slot-based identity.
 
 ## Video (UDP)
-One socket per display, Mac → `pc_ip:port`. Each datagram is a 9-byte header and a payload of at most 1200 bytes
-(receivers ignore datagrams larger than 1509 bytes, and frames of more than 8192 chunks):
+One socket per display, Mac → `pc_ip:port`. Each datagram is a 9-byte header and a payload of at most 1400 bytes
+(1200 before 2026-12; every chunk of a frame but the last has the same size, receivers take it from the first one;
+receivers ignore datagrams larger than 1509 bytes, and frames of more than 8192 chunks):
 
 | Bytes | Field |
 |---|---|
@@ -76,15 +77,16 @@ One socket per display, Mac → `pc_ip:port`. Each datagram is a 9-byte header a
 
 The payload is a chunk of one encoded frame: an Annex-B access unit for H.264/HEVC (keyframes carry SPS/PPS, plus VPS
 for HEVC), one temporal unit of low-overhead OBUs for AV1, one frame (or superframe) for VP9. See [CODECS.md](CODECS.md).
-The viewer accepts datagrams only from the Mac's address, abandons a frame that is not complete 100 ms after its first
-chunk, and drops its whole backlog and resyncs on the next keyframe if handling a packet ever stalls for 80 ms.
+The viewer accepts datagrams only from the Mac's address, abandons a frame that has received no new chunk for 100 ms,
+and drops its whole backlog and resyncs on the next keyframe if handling a packet ever stalls for 80 ms.
 
 The PC sends short ASCII messages back to the packet's source address (and repeats all of its current settings every 2 s,
 because UDP has no acknowledgement):
 
 | Message | Meaning |
 |---|---|
-| `K` | send a keyframe (decoder lost sync or the user chose Refresh) |
+| `K` | send a keyframe (decoder lost sync or the user chose Refresh). Repeated after 200 ms, 400 ms, then every 800 ms while none arrives; never while a keyframe is still arriving |
+| `T<frame_id> <t_capture_us> <t_encoded_us> <rx_us> <dec_us> <pres_us>` | latency probe reply, below |
 | `B<mbps>` | bitrate, 1–200 |
 | `C264` / `C265` / `CAV1` / `CVP9` | codec |
 | `F60` / `F120` | frame rate |
@@ -92,6 +94,17 @@ because UDP has no acknowledgement):
 | `L0` / `L1` | Apple low-latency rate control (the Mac pref `enc.llrc`, when set, wins) |
 | `P0` / `P1` | cursor overlay off/on (below) |
 | `V0` / `V1` | viewer minimized / restored: the Mac drops capture to 1 fps and stops encoding that display; on `V1` it sends a keyframe |
+
+The Mac marks video datagrams DSCP AF41 (`IP_TOS` 0x88) and macOS service class "interactive video", and paces them
+at 95% of its adapter's link speed (pref `net.pace` in Mbit/s, 0 = off) so a keyframe burst can't overflow the adapter.
+
+**Latency probe reply (`T`).** For a frame whose kind-`0x03` side-channel packet arrived (same frame id), once that
+frame has also been presented, the viewer sends once, in decimal ASCII: the frame id, the Mac's two times echoed
+unchanged, then PC microseconds counted from when the viewer read that frame's first chunk to: its last chunk (`rx`),
+the decoded picture being available (`dec`), Present() returning (`pres`). So `rx ≤ dec ≤ pres`. The reply goes out
+right after whichever of present and the `0x03` packet comes later (the viewer reads packets on the thread that decodes
+and presents, so normally right after the `0x03`). Frames dropped, never decoded or older than ~1 s get no reply;
+a Mac that never sends `0x03` gets none. Linux viewers answer too (`pres` = SDL_RenderPresent returned).
 
 ## Side-channel packets (Mac → PC, same UDP socket as the video)
 
@@ -101,8 +114,46 @@ A packet whose chunk count is 0 carries no video. The first payload byte is the 
 |---|---|
 | `0x01` status text | UTF-8, e.g. `Mac encode 1.8 ms (max 12.0)`; the viewer shows it in its title |
 | `0x02` cursor state | 9 bytes, see below |
+| `0x03` latency probe | 16 bytes: `t_capture_us` u64 BE, `t_encoded_us` u64 BE |
 
 Receivers ignore unknown kinds.
+
+## Latency probe
+
+After the last chunk of every encoded frame the Mac sends a side-channel packet with that frame's id in the header
+(chunk count 0) and kind `0x03`: `t_capture_us` (when ScreenCaptureKit handed the Mac the picture; for a re-encoded
+picture, e.g. a requested keyframe, when it was re-submitted) and `t_encoded_us` (when the encoder returned the frame),
+both on the Mac's monotonic clock (`CLOCK_UPTIME_RAW`) in microseconds. Payload 17 bytes with the kind byte.
+
+A PC that supports it answers on the back channel, in ASCII decimal:
+
+```
+T<frame_id> <t_capture_us> <t_encoded_us> <rx_us> <dec_us> <pres_us>
+```
+
+The first three are echoed. `rx_us`, `dec_us`, `pres_us` are PC-local microseconds from the arrival of that frame's
+first chunk to: last chunk arrived, decode finished, `Present()` returned. A frame that was never presented gets no reply.
+The PC needs no clock sync: the Mac only subtracts its own times.
+
+On the Mac (`now` = arrival of the reply):
+
+- `back = now − t_encoded − pres_us`: both network legs plus the send/receive wake-ups (and any wait in the Mac's pacer).
+  `net = back / 2` assumes both legs are equal.
+- end to end (capture to `Present()`) `= (t_encoded − t_capture) + back / 2 + pres_us`. Not counted: the compositor's
+  wait for the virtual display's next refresh before capture (`cap` below, when macOS reports it) and the PC monitor's scan-out.
+
+Once a second per display, while frames flow, the Mac log gets:
+
+```
+latency display 1: 59.8 fps 412 KB/s (3.3 Mbit/s) key 0 refine 0 same 0 drop 0 | cap 60 0.2/0.4/0.9 | enc 60 7.1/8.0/9.8 | net 58 0.8/1.1/2.0 | back 58 1.6/2.2/4.0 | rx 58 0.9/3.0/8.1 | dec 58 0.3/0.4/0.6 | pres 58 0.1/0.2/0.4 | e2e 58 9.5/12.0/18.3 | area% 60 1.2/30.0/100.0 (n p50/p95/max ms)
+```
+
+`key`/`refine`: keyframes and still-picture refinements sent; `same`: captured frames that macOS reported as unchanged;
+`drop`: datagrams the Mac gave up on (adapter queue full). Each timing is count, p50/p95/max in ms: `cap` compositor
+frame time → capture callback, `enc` capture callback → encoder output, `net`/`back` as above, `rx` first → last chunk
+on the PC (≈ frame size ÷ link speed: about 8 ms per 100 KB on 100 Mbit/s), `dec` = `dec_us − rx_us`,
+`pres` = `pres_us − dec_us`, `e2e` end to end. `area%` is the changed part of the screen per captured frame (from
+ScreenCaptureKit's dirty rectangles, not a time). With an older PC only the Mac-side columns appear.
 
 ## Cursor overlay (optional, chosen per viewer)
 

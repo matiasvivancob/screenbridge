@@ -5,7 +5,7 @@
 
 use std::io::{self, Read};
 use std::net::{TcpListener, TcpStream};
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 
@@ -74,6 +74,13 @@ fn serve() -> io::Result<()> {
 
 fn stream(s: &TcpStream, first: &str) -> io::Result<Child> {
     s.set_nodelay(true)?;
+    // Keep at most ~128 KB of not-yet-sent video in the kernel. Without it the send buffer grows to megabytes when the
+    // link is slower than the encoder (Wi-Fi), and the viewer sees the past; with it the writer blocks and share.py's
+    // leaky queue drops frames at the source instead.
+    unsafe extern "C" {
+        fn setsockopt(fd: i32, level: i32, name: i32, val: *const i32, len: u32) -> i32;
+    }
+    unsafe { setsockopt(s.as_raw_fd(), 6 /* IPPROTO_TCP */, 25 /* TCP_NOTSENT_LOWAT */, &(128 << 10), 4) };
     Command::new("python3")
         .args(["-c", include_str!("share.py"), &KBPS.to_string()])
         .arg(crate::config::dir().join("share-token"))
