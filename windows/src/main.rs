@@ -10,6 +10,7 @@ mod config;
 mod cursor;
 mod kvm;
 mod priority;
+mod probe;
 mod session;
 mod settings;
 mod tray;

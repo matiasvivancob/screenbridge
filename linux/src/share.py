@@ -232,7 +232,10 @@ def start():
     global pipe
     pipe = Gst.parse_launch(
         f"{source()} ! queue max-size-buffers=1 leaky=downstream ! vapostproc ! video/x-raw(memory:VAMemory),format=NV12 ! queue max-size-buffers=1"
-        f" ! vah264enc rate-control=cbr bitrate={kbps} b-frames=0 num-slices=1 key-int-max=240"
+        # cpb-size: 0.5 s of video (the smallest vah264enc accepts; its default is 2 s), so one frame can't take a big
+        # burst of the link. key-int-max: the most it allows; TCP loses nothing, so a keyframe is only needed at the
+        # start, and each one is a burst. target-usage 7: fastest preset (the encoder was the fps ceiling at 3024x1900).
+        f" ! vah264enc rate-control=cbr bitrate={kbps} cpb-size={kbps // 2} b-frames=0 num-slices=1 key-int-max=1024 target-usage=7"
         " ! h264parse config-interval=-1 ! video/x-h264,stream-format=avc3,alignment=au ! fdsink fd=1 sync=false")
     bus = pipe.get_bus()
     bus.add_signal_watch()
