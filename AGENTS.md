@@ -12,9 +12,8 @@ One native app per machine that extends the Mac's screens onto a Windows PC and 
 - Plan: `~/.claude/plans/golden-leaping-wave.md` (Mac-local, not in the repo). Phases 0-3 and most of 5 are done; 4 and 6 are open.
 
 ## Branches (important)
-- Mac work is on `unified`. PC work is on `kvm-pc` (lives in the PC clone `D:\Github\screenbridge`). `main` is the old 0.2.0 release.
-- The two branches have not been merged. `windows/src/kvm.rs` exists only on `kvm-pc`.
-- Nothing is pushed. **Do not push** unless the owner asks.
+- `unified` holds Mac, PC and Linux (PC branch `kvm-pc` merged 2026-12-08) and is pushed; releases are tagged from it. `main` is the old 0.2.0 release.
+- PC checkout: `D:\Github\screenbridge`. **Do not push** unless the owner asks.
 
 ## Owner rules (non-negotiable)
 - Plain, jargon-free explanations. Terse. Minimum code that needs to exist.
@@ -48,16 +47,8 @@ One native app per machine that extends the Mac's screens onto a Windows PC and 
   ```
   pkill -x ScreenBridge; sleep 1; rm -rf /Applications/ScreenBridge.app && ditto mac/build/ScreenBridge.app /Applications/ScreenBridge.app && open /Applications/ScreenBridge.app
   ```
-- **PC build** (on the PC, via ssh):
-  ```
-  cd /d D:\Github\screenbridge\windows && set CARGO_TARGET_DIR=D:\Github\screenbridge\windows\target-next&& set RUSTC=C:\Users\Matia\.rustup\toolchains\stable-x86_64-pc-windows-msvc\bin\rustc.exe&& C:\Users\Matia\.rustup\toolchains\stable-x86_64-pc-windows-msvc\bin\cargo.exe build --release
-  ```
-- **PC deploy** (the running exe is locked, kill it first; this closes the Mac's viewer windows):
-  ```
-  taskkill /f /im screenbridge.exe & ping -n 4 127.0.0.1 >nul & copy /y D:\Github\screenbridge\windows\target-next\release\screenbridge.exe D:\Github\screenbridge\windows\target-dev\release\screenbridge.exe & schtasks /run /tn sbrun
-  ```
-  `sbrun` runs `windows\bench-run.cmd`/`.vbs`. Don't delete those.
-- **Mac log:** `~/Library/Logs/ScreenBridge.log`. The PC has no KVM log.
+- **PC build:** from a terminal on the PC (cargo fails over ssh), `cd D:\Github\screenbridge\windows` and `cargo build --release`. The app is `windows\target\release\screenbridge.exe`, the only exe to run: the old `target-dev`/`target-next` copies and the `sbrun` task (`windows\bench-run.*`, still pointing at `target-dev`) are what mixed versions up. The running exe is locked: quit it first (this closes the Mac's viewer windows).
+- **Mac log:** `~/Library/Logs/ScreenBridge.log`. PC KVM log: `%APPDATA%\ScreenBridge\kvm.log` (why each link opens and closes; UTC times).
 - **Stats log:** create `%APPDATA%\screenbridge\bench.txt` on the PC and per-second stats append to `bench.csv` (fps, encode ms, lost packets per display). Delete `bench.txt` afterwards.
 - No automated tests exist. Verify by running the app. Typecheck/build after a series of changes.
 
@@ -68,6 +59,7 @@ One native app per machine that extends the Mac's screens onto a Windows PC and 
 - Hand builds report `<VERSION>-dev` and are replaced only by a higher version number. The Mac's root input helper keeps its old copy until a reboot.
 
 ## Gotchas that already cost time
+- **Windows Defender** (2026-12-08) killed a fresh unsigned build seconds after it was put in the HKCU Run key (`Behavior:Win32/Persistence.A!ml`), deleted the exe and the Run entry. It died with the input on the Deck, so the cursor stayed invisible (fix: `SystemParametersInfo(SPI_SETCURSORS)`). Don't add Run entries by hand; Defender exceptions are the owner's call.
 - **Port 47812 clash:** the old LaunchDaemon `com.matias.vhid-bridge` (plist still in `/Library/LaunchDaemons`) holds the port if enabled. It is now `disabled`. If mouse/keyboard/iPad stop working while screens still stream, check `pgrep -fl vhid-bridge` first. The app retries silently (no log) when the bind fails.
 - Fast relaunches make macOS refuse virtual displays ("refused to create the virtual display"); a clean restart fixes it. Also happens when the built-in screen is asleep (ghost displays linger): run `caffeinate -u -t 2`, then relaunch.
 - Synergy injects CGEvents without modifier flags and can fight for the mouse.

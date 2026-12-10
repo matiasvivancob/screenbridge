@@ -1,5 +1,5 @@
 //! ScreenBridge for Linux (KDE Wayland): shows a Mac's extra displays on this machine's monitors, and takes
-//! keyboard and mouse from a computer named in kvm.json (kvm.rs), which can also show an extra monitor of this one (share.rs).
+//! keyboard and mouse from the seat or a computer named in kvm.json (kvm.rs), which can also show an extra monitor of this one (share.rs).
 //!   screenbridge                  link to the Mac; turn displays on from the Mac's menu
 //!   screenbridge --on             same, and turn every display on once linked
 //!   screenbridge --view PORT N    one bare viewer on monitor N, for testing with tools/test_sender.py
@@ -29,7 +29,9 @@ use std::sync::{Arc, mpsc};
 fn main() {
     // session.rs introduces this machine by COMPUTERNAME. Set before any other thread exists.
     if let Ok(h) = std::fs::read_to_string("/proc/sys/kernel/hostname") {
-        unsafe { std::env::set_var("COMPUTERNAME", h.trim()) };
+        // In a distrobox the name is "<container>.<host>"; keep the host's.
+        let h = std::env::var("CONTAINER_ID").ok().and_then(|c| h.trim().strip_prefix(&format!("{c}.")).map(str::to_string)).unwrap_or_else(|| h.trim().into());
+        unsafe { std::env::set_var("COMPUTERNAME", h) };
     }
     let rx = viewer::init();
     let args: Vec<String> = std::env::args().collect();

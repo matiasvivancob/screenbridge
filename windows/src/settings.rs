@@ -1,11 +1,12 @@
-//! Standalone settings editor for the Windows app.
+//! The main window (`screenbridge.exe --settings`, a separate process from the tray): Home starts and stops
+//! sharing with a chosen client; the other tabs edit the settings.
 
 use crate::config::{self, Codec, Config, DiscoveredMac, DisplayCfg, Monitor};
 use crate::kvm::{self, KvmCfg, KvmState, Rect};
 use eframe::egui;
 use std::time::{Duration, Instant};
 
-const DISCOVERY_INTERVAL: Duration = Duration::from_secs(2);
+const DISCOVERY_INTERVAL: Duration = Duration::from_secs(1);
 const RESOLUTIONS: [(u32, u32); 7] = [
     (1280, 720),
     (1600, 900),
@@ -17,17 +18,123 @@ const RESOLUTIONS: [(u32, u32); 7] = [
 ];
 
 pub fn run() -> eframe::Result<()> {
+    use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
+    use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, SW_RESTORE, SetForegroundWindow, ShowWindow};
+    // One window: opening it again brings the open one to the front.
+    let _guard = unsafe { windows::Win32::System::Threading::CreateMutexW(None, true, &crate::tray::instance_name("ScreenBridgeWindow")) };
+    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        if let Ok(h) = unsafe { FindWindowW(None, windows::core::w!("ScreenBridge")) } {
+            unsafe {
+                _ = ShowWindow(h, SW_RESTORE);
+                _ = SetForegroundWindow(h);
+            }
+        }
+        return Ok(());
+    }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([640.0, 600.0])
+            .with_inner_size([880.0, 640.0])
+            .with_min_inner_size([720.0, 480.0])
             .with_resizable(true),
         ..Default::default()
     };
     eframe::run_native(
-        "ScreenBridge Settings",
+        "ScreenBridge",
         options,
-        Box::new(|_| Ok(Box::new(Settings::new()))),
+        Box::new(|cc| {
+            theme(&cc.egui_ctx);
+            Ok(Box::new(Settings::new()))
+        }),
     )
+}
+
+const ACCENT: egui::Color32 = egui::Color32::from_rgb(0x3B, 0x82, 0xF6);
+const GREEN: egui::Color32 = egui::Color32::from_rgb(0x22, 0xC5, 0x5E);
+const GREY: egui::Color32 = egui::Color32::from_rgb(0x9C, 0xA3, 0xAF);
+
+/// Bigger text, more room, rounded widgets and one accent colour; light or dark follows Windows.
+fn theme(ctx: &egui::Context) {
+    use egui::{FontId, TextStyle};
+    ctx.all_styles_mut(|s| {
+        s.text_styles = [
+            (TextStyle::Heading, FontId::proportional(24.0)),
+            (TextStyle::Body, FontId::proportional(15.0)),
+            (TextStyle::Button, FontId::proportional(15.0)),
+            (TextStyle::Small, FontId::proportional(12.5)),
+            (TextStyle::Monospace, FontId::monospace(14.0)),
+        ]
+        .into();
+        s.spacing.item_spacing = egui::vec2(10.0, 8.0);
+        s.spacing.button_padding = egui::vec2(12.0, 6.0);
+        s.spacing.interact_size.y = 28.0;
+        let r = egui::CornerRadius::same(6);
+        for w in [&mut s.visuals.widgets.noninteractive, &mut s.visuals.widgets.inactive, &mut s.visuals.widgets.hovered, &mut s.visuals.widgets.active, &mut s.visuals.widgets.open] {
+            w.corner_radius = r;
+        }
+        s.visuals.selection.bg_fill = ACCENT;
+        s.visuals.selection.stroke.color = egui::Color32::WHITE;
+        s.visuals.hyperlink_color = ACCENT;
+    });
+}
+
+/// A titled, rounded box that groups related settings.
+fn card<R>(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let v = ui.visuals();
+    egui::Frame::new()
+        .fill(v.faint_bg_color)
+        .stroke(v.widgets.noninteractive.bg_stroke)
+        .corner_radius(10)
+        .inner_margin(16)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            if !title.is_empty() {
+                ui.label(egui::RichText::new(title).size(17.0).strong());
+                ui.add_space(4.0);
+            }
+            add(ui)
+        })
+        .inner
+}
+
+/// A coloured dot before a line of text.
+fn dot(ui: &mut egui::Ui, color: egui::Color32, text: impl Into<egui::WidgetText>) {
+    ui.horizontal(|ui| {
+        let (r, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+        ui.painter().circle_filled(r.center(), 5.0, color);
+        ui.label(text);
+    });
+}
+
+/// One client: a selectable row with its name, online dot and what it takes.
+fn client_row(ui: &mut egui::Ui, chosen: bool, on: bool, name: &str, offers: &str) -> egui::Response {
+    let v = ui.visuals();
+    let (fill, stroke) = if chosen { (ACCENT.gamma_multiply(0.15), egui::Stroke::new(1.5, ACCENT)) } else { (v.extreme_bg_color, v.widgets.noninteractive.bg_stroke) };
+    let r = egui::Frame::new()
+        .fill(fill)
+        .stroke(stroke)
+        .corner_radius(8)
+        .inner_margin(egui::Margin::symmetric(12, 10))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(egui::RichText::new(name).strong());
+                    ui.label(egui::RichText::new(offers).small().weak());
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(if on { "online" } else { "offline" });
+                    let (r, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+                    ui.painter().circle_filled(r.center(), 5.0, if on { GREEN } else { GREY });
+                });
+            });
+        })
+        .response;
+    ui.add_space(4.0);
+    ui.interact(r.rect, r.id.with("pick"), egui::Sense::click())
+}
+
+fn primary(text: &str) -> egui::Button<'_> {
+    egui::Button::new(egui::RichText::new(text).color(egui::Color32::WHITE).strong()).fill(ACCENT).min_size(egui::vec2(200.0, 40.0)).corner_radius(8)
 }
 
 struct Settings {
@@ -35,6 +142,7 @@ struct Settings {
     saved: Config,
     monitors: Vec<Monitor>,
     macs: Vec<DiscoveredMac>,
+    machines: Vec<config::Machine>,
     next_discovery: Instant,
     error: Option<String>,
     saved_notice: bool,
@@ -47,14 +155,39 @@ struct Settings {
     grab: Option<(i32, i32)>,
     arrange: bool,
     mac_edit: Option<(usize, Vec<Rect>)>,
+    /// What the tray says it is doing (status.json).
+    status: Status,
+    /// The Mac chosen on Home; saved as `mac_name` when sharing starts.
+    client: String,
 }
+
+#[derive(serde::Deserialize, Default)]
+#[serde(default)]
+struct Status {
+    sharing: bool,
+    link: String,
+    kvm: String,
+}
+
+fn load_status() -> Status {
+    std::fs::read_to_string(config::dir().join("status.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+}
+
+/// Seen in the last 10 s (they announce every 2 s).
+fn online(last_seen: u64) -> bool {
+    config::unix_now().saturating_sub(last_seen) <= 10
+}
+
+const TABS: [(Tab, &str); 6] = [(Tab::Home, "Home"), (Tab::Displays, "Displays"), (Tab::Layout, "Layout"), (Tab::Keys, "Keyboard"), (Tab::Clipboard, "Clipboard"), (Tab::Machines, "Machines")];
 
 #[derive(PartialEq, Clone, Copy)]
 enum Tab {
+    Home,
     Displays,
     Layout,
     Keys,
     Clipboard,
+    Machines,
 }
 
 impl Settings {
@@ -64,7 +197,9 @@ impl Settings {
         let config = Config::load();
         let kvm = KvmCfg::load();
         Self {
-            tab: Tab::Displays,
+            tab: Tab::Home,
+            status: load_status(),
+            client: config.mac_name.clone(),
             kvm_saved: kvm.clone(),
             kvm,
             kvm_state: kvm::load_state(),
@@ -75,6 +210,7 @@ impl Settings {
             config,
             monitors: config::monitors(),
             macs: config::load_discovered(),
+            machines: config::load_machines(),
             next_discovery: Instant::now() + DISCOVERY_INTERVAL,
             error: None,
             saved_notice: false,
@@ -138,7 +274,9 @@ impl eframe::App for Settings {
         let now = Instant::now();
         if now >= self.next_discovery {
             self.macs = config::load_discovered();
+            self.machines = config::load_machines();
             self.kvm_state = kvm::load_state();
+            self.status = load_status();
             self.next_discovery = now + DISCOVERY_INTERVAL;
         }
         ctx.request_repaint_after(self.next_discovery.saturating_duration_since(now));
@@ -158,69 +296,61 @@ impl eframe::App for Settings {
         let mut save_clicked = false;
         let mut close_clicked = false;
 
-        egui::Panel::bottom("settings_actions").show(ui, |ui| {
-            ui.horizontal(|ui| {
-                save_clicked = ui.button("Save").clicked();
-                close_clicked = ui.button("Close").clicked();
-            });
-            if let Some(error) = &self.error {
-                ui.colored_label(egui::Color32::RED, error);
+        egui::Panel::left("nav").resizable(false).exact_size(190.0).show(ui, |ui| {
+            ui.add_space(14.0);
+            ui.label(egui::RichText::new("ScreenBridge").size(20.0).strong());
+            ui.label(egui::RichText::new(crate::update::VERSION).small().weak());
+            ui.add_space(18.0);
+            for (t, name) in TABS {
+                let b = egui::Button::selectable(self.tab == t, egui::RichText::new(name).size(15.5)).min_size(egui::vec2(ui.available_width(), 34.0));
+                if ui.add(b).clicked() {
+                    self.tab = t;
+                }
             }
-            if self.saved_notice {
-                ui.label("Saved. Changes apply the next time you extend.");
-            }
-            if self.confirm_close {
-                ui.label("Unsaved changes. Click Close again to discard them.");
-            }
-        });
-
-        egui::CentralPanel::default().show(ui, |ui| {
-            ui.horizontal(|ui| {
-                for (t, name) in [(Tab::Displays, "Displays"), (Tab::Layout, "Layout"), (Tab::Keys, "Keys"), (Tab::Clipboard, "Clipboard")] {
-                    ui.selectable_value(&mut self.tab, t, name);
+            ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+                ui.add_space(12.0);
+                if self.status.sharing {
+                    dot(ui, GREEN, "Sharing");
+                } else {
+                    dot(ui, GREY, "Not sharing");
                 }
             });
-            ui.separator();
+        });
+
+        // Home has nothing to save.
+        if self.tab != Tab::Home {
+            egui::Panel::bottom("settings_actions").show(ui, |ui| {
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    let dirty = self.dirty();
+                    save_clicked = ui.add_enabled(dirty, primary("Save").min_size(egui::vec2(110.0, 34.0))).clicked();
+                    close_clicked = ui.add(egui::Button::new("Close").min_size(egui::vec2(90.0, 34.0))).clicked();
+                });
+                if let Some(error) = &self.error {
+                    ui.colored_label(egui::Color32::RED, error);
+                }
+                if self.saved_notice {
+                    ui.label("Saved. Changes apply the next time you start sharing.");
+                }
+                if self.confirm_close {
+                    ui.label("Unsaved changes. Click Close again to discard them.");
+                }
+            });
+        }
+
+        egui::CentralPanel::default().frame(egui::Frame::central_panel(ui.style()).inner_margin(24)).show(ui, |ui| {
+            ui.heading(TABS.iter().find(|t| t.0 == self.tab).map_or("", |t| t.1));
+            ui.add_space(10.0);
+            if self.tab == Tab::Home {
+                self.home(ui);
+                return;
+            }
             if self.tab != Tab::Displays {
                 self.kvm_tab(ui);
                 return;
             }
             egui::ScrollArea::vertical().show(ui, |ui| {
-                ui.heading("Mac");
-                let now = config::unix_now();
-                let mac_label = |mac: &DiscoveredMac| {
-                    let status = if now.saturating_sub(mac.last_seen) <= 10 {
-                        "online"
-                    } else {
-                        "offline"
-                    };
-                    format!("{} ({status})", mac.name)
-                };
-                let selected_mac = if self.config.mac_name.is_empty() {
-                    "Automatic (first Mac found)".to_owned()
-                } else {
-                    self.macs
-                        .iter()
-                        .find(|mac| mac.name == self.config.mac_name)
-                        .map(&mac_label)
-                        .unwrap_or_else(|| format!("{} (offline)", self.config.mac_name))
-                };
-                egui::ComboBox::from_id_salt("mac")
-                    .selected_text(selected_mac)
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(
-                            &mut self.config.mac_name,
-                            String::new(),
-                            "Automatic (first Mac found)",
-                        );
-                        for mac in &self.macs {
-                            ui.selectable_value(
-                                &mut self.config.mac_name,
-                                mac.name.clone(),
-                                mac_label(mac),
-                            );
-                        }
-                    });
+                card(ui, "Mac address", |ui| {
                 ui.label("Manual address (optional)");
                 ui.add(
                     egui::TextEdit::singleline(&mut self.config.mac_address)
@@ -228,17 +358,15 @@ impl eframe::App for Settings {
                 );
                 ui.label(
                     egui::RichText::new(
-                        "Use this if the Mac is on another network or not found automatically.",
+                        "Pick the Mac on the Home tab. Use this only if it is on another network or not found automatically.",
                     )
                     .small()
                     .weak(),
                 );
+                });
 
-                ui.checkbox(&mut self.config.auto_connect, "Connect to the Mac in the background when ScreenBridge starts")
-                    .on_hover_text("Keeps a tiny link to the Mac. No displays turn on until you toggle them (or mark them \"On at connect\").");
-
-                ui.separator();
-                ui.heading("Displays");
+                ui.add_space(12.0);
+                card(ui, "Displays", |ui| {
                 let mut remove = None;
                 egui::ScrollArea::horizontal()
                     .id_salt("display_scroll")
@@ -380,8 +508,10 @@ impl eframe::App for Settings {
                     });
                 }
 
-                ui.separator();
-                ui.heading("Stream");
+                });
+
+                ui.add_space(12.0);
+                card(ui, "Stream", |ui| {
                 ui.horizontal(|ui| {
                     ui.label("Codec");
                     ui.radio_value(&mut self.config.codec, Codec::H264, "H.264")
@@ -471,6 +601,7 @@ impl eframe::App for Settings {
                     .small()
                     .weak(),
                 );
+                });
             });
         });
 
@@ -496,6 +627,95 @@ impl eframe::App for Settings {
 }
 
 impl Settings {
+    /// Host (this PC) and client (a Mac): nothing is shared until Start.
+    fn home(&mut self, ui: &mut egui::Ui) {
+        let sharing = self.status.sharing;
+        if self.client.is_empty() || !self.macs.iter().any(|m| m.name == self.client) {
+            // Nothing chosen yet (or the chosen Mac was never seen here): take the Mac seen most recently.
+            if let Some(m) = self.macs.iter().max_by_key(|m| m.last_seen) {
+                self.client = m.name.clone();
+            }
+        }
+        let tray = unsafe { windows::Win32::UI::WindowsAndMessaging::FindWindowW(windows::core::w!("ScreenBridgeTray"), None) }.ok();
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            card(ui, "", |ui| {
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        if sharing {
+                            dot(ui, GREEN, egui::RichText::new(format!("Sharing with {}", self.client)).size(18.0).strong());
+                            ui.label(format!("Screens: {}", self.status.link));
+                            ui.label(format!("Keyboard and mouse: {}", self.status.kvm));
+                        } else {
+                            dot(ui, GREY, egui::RichText::new("Not sharing").size(18.0).strong());
+                            ui.label("Nothing connects until you press Start sharing.");
+                        }
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if sharing {
+                            if ui.add(egui::Button::new(egui::RichText::new("Stop sharing").strong()).min_size(egui::vec2(160.0, 40.0)).corner_radius(8)).clicked() {
+                                self.post(tray, crate::tray::WM_STOP);
+                                self.status.sharing = false; // until the tray confirms
+                            }
+                        } else if ui.add_enabled(!self.client.is_empty() && tray.is_some(), primary("Start sharing")).clicked() {
+                            let mut c = Config::load();
+                            c.mac_name = self.client.clone();
+                            match c.save() {
+                                Ok(()) => {
+                                    self.config.mac_name = self.client.clone();
+                                    self.saved.mac_name = self.client.clone();
+                                    self.post(tray, crate::tray::WM_START);
+                                    self.status.sharing = true;
+                                    self.status.link = "Connecting…".into();
+                                    self.status.kvm = "Connecting…".into();
+                                }
+                                Err(e) => self.error = Some(format!("Could not save the client: {e}")),
+                            }
+                        }
+                    });
+                });
+                if tray.is_none() {
+                    ui.colored_label(egui::Color32::RED, "ScreenBridge isn't running. Start it from the Start menu.");
+                }
+                if let Some(error) = &self.error {
+                    ui.colored_label(egui::Color32::RED, error);
+                }
+            });
+            ui.add_space(12.0);
+            card(ui, "Host", |ui| {
+                dot(ui, GREEN, egui::RichText::new(std::env::var("COMPUTERNAME").unwrap_or_else(|_| "This PC".into())).strong());
+                ui.label(egui::RichText::new(format!("This PC · {} monitors, keyboard and mouse", self.monitors.len())).weak());
+            });
+            ui.add_space(12.0);
+            card(ui, "Client", |ui| {
+                if self.macs.is_empty() && self.machines.is_empty() {
+                    ui.label("No computer found yet. Open ScreenBridge on the Mac, on the same network.");
+                }
+                for mac in &self.macs {
+                    let on = online(mac.last_seen);
+                    let chosen = self.client == mac.name;
+                    let r = ui.add_enabled_ui(!sharing, |ui| client_row(ui, chosen, on, &mac.name, "Screens, keyboard and mouse")).inner;
+                    if r.clicked() {
+                        self.client = mac.name.clone();
+                    }
+                }
+                for m in &self.machines {
+                    let how = match self.kvm.machines.iter().find(|t| t.id == m.id).filter(|t| !t.hotkey.is_empty()) {
+                        Some(t) => format!("Keyboard and mouse with {} while sharing · screen not yet", t.hotkey),
+                        None => "Keyboard and mouse: turn it on in Machines · screen not yet".into(),
+                    };
+                    ui.add_enabled_ui(false, |ui| client_row(ui, false, online(m.last_seen), &m.name, &how));
+                }
+            });
+        });
+    }
+
+    fn post(&self, tray: Option<windows::Win32::Foundation::HWND>, msg: u32) {
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        if let Some(h) = tray {
+            unsafe { _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(Some(h), msg, WPARAM(0), LPARAM(0)) };
+        }
+    }
+
     fn dirty(&self) -> bool {
         self.config != self.saved || self.kvm != self.kvm_saved
     }
@@ -503,8 +723,9 @@ impl Settings {
     /// Layout, Keys and Clipboard: the PC -> Mac keyboard and mouse (KVM).
     fn kvm_tab(&mut self, ui: &mut egui::Ui) {
         match self.tab {
-            Tab::Layout => self.layout(ui),
-            Tab::Keys => {
+            Tab::Layout => card(ui, "", |ui| self.layout(ui)),
+            Tab::Machines => card(ui, "", |ui| self.machines_tab(ui)),
+            Tab::Keys => card(ui, "", |ui| {
                 const MAC: [&str; 3] = ["Control", "Option", "Command"];
                 egui::Grid::new("kvm_mods").num_columns(2).show(ui, |ui| {
                     for (i, pc) in ["Ctrl", "Alt", "Win"].into_iter().enumerate() {
@@ -523,17 +744,81 @@ impl Settings {
                     ui.text_edit_singleline(&mut self.kvm.hotkey);
                 });
                 ui.label("Brings the Mac screens up and the keyboard and mouse to the Mac; press it again to come back. Like Ctrl+Shift+Alt+Home; empty turns it off.");
-            }
-            _ => {
+            }),
+            _ => card(ui, "", |ui| {
                 ui.checkbox(&mut self.kvm.clip, "Share the clipboard with the Mac");
                 ui.label("Text, images (PNG) and files up to 8 MB.");
-            }
+            }),
         }
     }
 
+    /// Linux machines heard on the network, and which of them the keyboard and mouse can switch to.
+    fn machines_tab(&mut self, ui: &mut egui::Ui) {
+        ui.label("Linux computers running ScreenBridge (like the Steam Deck) appear here on their own. Turn one on to move the keyboard and mouse to it with its hotkey; press the hotkey again, or Pause/Break, to come back.");
+        ui.add_space(6.0);
+        let now = config::unix_now();
+        let host = |a: &str| a.rsplit_once(':').map_or(a, |(h, _)| h).to_string();
+        // A machine saved by IP only (the old "deck" setting) takes its announced id; stored with the next Save.
+        kvm::adopt(&mut self.kvm.machines, &self.machines);
+        // One row per machine heard, then per saved one not heard (yet).
+        let mut rows: Vec<(Option<config::Machine>, Option<usize>)> = self
+            .machines
+            .iter()
+            .map(|m| (Some(m.clone()), self.kvm.machines.iter().position(|t| t.id == m.id || (t.id.is_empty() && host(&t.address) == m.ip))))
+            .collect();
+        for i in 0..self.kvm.machines.len() {
+            if !rows.iter().any(|r| r.1 == Some(i)) {
+                rows.push((None, Some(i)));
+            }
+        }
+        if rows.is_empty() {
+            ui.label("None found yet. Make sure ScreenBridge is running on the other computer and it is on this network.");
+            return;
+        }
+        egui::Grid::new("machines").num_columns(5).striped(true).show(ui, |ui| {
+            for h in ["Name", "Address", "Status", "Use", "Hotkey"] {
+                ui.strong(h);
+            }
+            ui.end_row();
+            let mut remove = None;
+            for (m, used) in rows {
+                let t = used.map(|i| self.kvm.machines[i].clone());
+                ui.label(m.as_ref().map_or_else(|| t.as_ref().unwrap().name.clone(), |m| m.name.clone()));
+                ui.label(m.as_ref().map_or_else(|| host(&t.as_ref().unwrap().address), |m| m.ip.clone()));
+                let online = m.as_ref().is_some_and(|m| now.saturating_sub(m.last_seen) <= 10);
+                let offers = m.as_ref().map(|m| [(m.input != 0, "keyboard and mouse"), (m.screen != 0, "screen")].iter().filter(|o| o.0).map(|o| o.1).collect::<Vec<_>>().join(", ")).unwrap_or_default();
+                ui.label(if online { "online" } else { "offline" }).on_hover_text(if offers.is_empty() { "Not heard on the network".to_string() } else { format!("Offers: {offers}") });
+                let mut on = used.is_some();
+                if ui.checkbox(&mut on, "").changed() {
+                    match (on, used, &m) {
+                        (true, None, Some(m)) => {
+                            let hotkey = if self.kvm.machines.is_empty() { "Ctrl+Shift+Alt+End".into() } else { String::new() };
+                            self.kvm.machines.push(kvm::Target { id: m.id.clone(), name: m.name.clone(), address: m.ip.clone(), hotkey });
+                        }
+                        (false, Some(i), _) => remove = Some(i),
+                        _ => {}
+                    }
+                }
+                match used {
+                    Some(i) => {
+                        ui.add(egui::TextEdit::singleline(&mut self.kvm.machines[i].hotkey).desired_width(160.0).hint_text("Ctrl+Shift+Alt+End"));
+                    }
+                    None => {
+                        ui.label("");
+                    }
+                }
+                ui.end_row();
+            }
+            if let Some(i) = remove {
+                self.kvm.machines.remove(i);
+            }
+        });
+        ui.add_space(6.0);
+        ui.label("Showing a machine's screen on a PC monitor comes in a later version.");
+    }
+
     fn layout(&mut self, ui: &mut egui::Ui) {
-        ui.checkbox(&mut self.kvm.enabled, "Share this PC's keyboard and mouse with the Mac")
-            .on_hover_text("Push the pointer through the linked edge to move to the Mac. Don't run KvmBridge at the same time.");
+        ui.label("Push the pointer through the linked edge to move to the Mac while sharing (Home tab). Don't run KvmBridge at the same time.");
         ui.horizontal(|ui| {
             ui.label("Mac address");
             ui.text_edit_singleline(&mut self.kvm.host);

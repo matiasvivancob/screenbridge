@@ -1,14 +1,17 @@
 //! Keyboard and mouse from another computer, played through a virtual device (/dev/uinput). Same line protocol as the
-//! Mac's (spec: mac/Sources/KVM/KVM.swift), plus `W v h`: wheel in 1/120 notches. Off unless ~/.config/ScreenBridge/
-//! kvm.json names who may connect: {"hosts": ["192.168.1.39"]}
+//! Mac's (spec: mac/Sources/KVM/KVM.swift), plus `W v h`: wheel in 1/120 notches.
+//! Who may connect (here and in share.rs), kept in ~/.config/ScreenBridge/kvm.json: the seat, the first computer whose
+//! first line is `i <id>` (trust on first use; delete "seat" and restart to pick another), and any IP in "hosts", for
+//! senders without an id: {"seat": "<id>", "hosts": ["192.168.1.39"]}
 //! Not done: edges (x), clipboard (t), layout (c, La, g), mouse profile (P), iPad (E).
 
 use std::collections::BTreeSet;
 use std::ffi::{c_int, c_ulong};
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, Write};
-use std::net::{IpAddr, TcpListener, TcpStream};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::{IpAddr, TcpListener, TcpStream, UdpSocket};
 use std::os::fd::AsRawFd;
+use std::sync::Mutex;
 use std::time::Duration;
 
 const PORT: u16 = 47812;
@@ -130,50 +133,110 @@ impl Device {
     }
 }
 
-/// Starts listening, here and in share.rs, if kvm.json allows anyone.
-pub fn start() {
-    #[derive(serde::Deserialize)]
-    struct Conf {
-        hosts: Vec<IpAddr>,
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct Trust {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    seat: String,
+    #[serde(default)]
+    hosts: Vec<IpAddr>,
+}
+
+static TRUST: Mutex<Option<Trust>> = Mutex::new(None);
+
+/// Whether a connection from `ip` whose first line is `first` may drive or watch this machine.
+pub fn allowed(ip: IpAddr, first: &str) -> bool {
+    let mut t = TRUST.lock().unwrap();
+    let Some(t) = t.as_mut() else { return false };
+    let id = first.strip_prefix("i ").filter(|id| (1..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'));
+    if let Some(id) = id
+        && t.seat.is_empty()
+    {
+        t.seat = id.into();
+        match std::fs::write(crate::config::dir().join("kvm.json"), serde_json::to_string_pretty(t).unwrap()) {
+            Ok(()) => println!("kvm: {ip} ({id}) is the seat now"),
+            Err(e) => println!("kvm: kvm.json: {e}"),
+        }
     }
-    let Ok(text) = std::fs::read_to_string(crate::config::dir().join("kvm.json")) else { return };
-    let hosts = match serde_json::from_str::<Conf>(&text) {
-        Ok(c) => c.hosts,
-        Err(e) => return println!("kvm: kvm.json: {e}"),
+    id.is_some_and(|id| id == t.seat) || t.hosts.contains(&ip)
+}
+
+/// A connection's first line, without the newline. Reads byte by byte so nothing after it is taken from the socket.
+pub fn first_line(mut s: &TcpStream) -> io::Result<String> {
+    s.set_read_timeout(Some(LEASE))?;
+    let mut line = Vec::new();
+    let mut b = [0];
+    while s.read(&mut b)? == 1 && b[0] != b'\n' && line.len() < 256 {
+        line.push(b[0]);
+    }
+    Ok(String::from_utf8_lossy(&line).trim_end().to_string())
+}
+
+/// Starts listening, here and in share.rs, and announcing this machine.
+pub fn start() {
+    let path = crate::config::dir().join("kvm.json");
+    let t = match std::fs::read_to_string(&path) {
+        Err(_) => Trust::default(),
+        Ok(text) => match serde_json::from_str::<Trust>(&text) {
+            Ok(t) => t,
+            Err(e) => return println!("kvm: kvm.json: {e}"), // never overwrite a file the user is editing
+        },
     };
-    crate::share::start(hosts.clone());
-    std::thread::spawn(move || {
-        if let Err(e) = serve(&hosts) {
+    *TRUST.lock().unwrap() = Some(t);
+    crate::share::start();
+    std::thread::spawn(|| {
+        if let Err(e) = serve() {
             println!("kvm: stopped: {e}");
         }
     });
+    std::thread::spawn(announce);
 }
 
-fn serve(hosts: &[IpAddr]) -> io::Result<()> {
+/// Every 2 s, to 255.255.255.255:47801, so the PC can list this machine by name (docs/PROTOCOL.md, Discovery).
+fn announce() {
+    let id = crate::config::Config::load().pc_id;
+    let name = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Linux".into());
+    let msg = serde_json::json!({"type": "target", "id": id, "name": name, "offers": ["input", "screen"], "input": PORT, "screen": crate::share::PORT, "version": 1}).to_string();
+    let sock = match UdpSocket::bind(("0.0.0.0", 0)).and_then(|s| s.set_broadcast(true).map(|_| s)) {
+        Ok(s) => s,
+        Err(e) => return println!("announce: {e}"),
+    };
+    let mut failing = false;
+    loop {
+        let r = sock.send_to(msg.as_bytes(), ("255.255.255.255", crate::config::DISCOVERY_PORT));
+        if r.is_err() != failing {
+            failing = r.is_err();
+            println!("announce: {}", r.map_or_else(|e| e.to_string(), |_| "working".into()));
+        }
+        std::thread::sleep(Duration::from_secs(2));
+    }
+}
+
+fn serve() -> io::Result<()> {
     let mut dev = Device::new()?;
     let l = TcpListener::bind(("0.0.0.0", PORT))?;
     println!("kvm: listening on {PORT}");
     loop {
         let Ok((s, from)) = l.accept() else { continue };
-        if !hosts.contains(&from.ip()) {
+        let first = first_line(&s).unwrap_or_default();
+        if !allowed(from.ip(), &first) {
             println!("kvm: refused {}", from.ip());
             continue;
         }
         println!("kvm: {} connected", from.ip());
-        let end = session(&s, &mut dev);
+        let end = session(&s, &mut dev, first);
         dev.release()?;
         println!("kvm: {} gone ({end:?})", from.ip());
     }
 }
 
-fn session(s: &TcpStream, dev: &mut Device) -> io::Result<()> {
+fn session(s: &TcpStream, dev: &mut Device, first: String) -> io::Result<()> {
     s.set_nodelay(true)?;
     s.set_read_timeout(Some(LEASE))?;
     s.set_write_timeout(Some(LEASE))?;
     let mut on = false; // between e and l
     let mut r = BufReader::new(s);
-    let mut line = String::new();
-    while r.read_line(&mut line)? > 0 {
+    let mut line = first + "\n";
+    loop {
         let cmd = line.trim_end();
         match cmd.split(' ').next() {
             Some("h") => (&*s).write_all(b"h\n")?,
@@ -194,8 +257,10 @@ fn session(s: &TcpStream, dev: &mut Device) -> io::Result<()> {
             _ => {}
         }
         line.clear();
+        if r.read_line(&mut line)? == 0 {
+            return Ok(());
+        }
     }
-    Ok(())
 }
 
 #[cfg(test)]

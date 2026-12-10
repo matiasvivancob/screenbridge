@@ -2,6 +2,19 @@
 
 Last updated: 2026-12-10. Update this whenever state changes.
 
+
+## 2026-12-10: host/client flow and main window on the PC (uncommitted, on top of the Machines work)
+- Nothing connects at startup: `auto_connect` is gone from `config.json` and KVM sharing is a runtime flag (`kvm.json` `enabled` is no longer read or written).
+- The settings window is now the main window "ScreenBridge" (one instance; opens on a manual start and on tray double-click, not after an update restart). New **Home** tab: host = this PC; client = a discovered Mac (radio list, saved as `mac_name`); **Start/Stop sharing** posts `WM_START`/`WM_STOP` to the tray window. Start = link + all enabled displays on + KVM; Stop = all off. Linux machines are listed with their hotkey.
+- The tray writes `status.json` (sharing, link and KVM text) for the window. Tray menu: Start sharing with <Mac>/Stop sharing, Open ScreenBridge…; the separate Connect and "Share keyboard & mouse" items are gone. The Mac picker moved from Displays to Home.
+- Look: left sidebar (Home, Displays, Layout, Keyboard, Clipboard, Machines; sharing dot at the bottom), bigger text and spacing, rounded cards, blue accent, light/dark follows Windows. Home: status card with Start/Stop, Host card, Client cards (pick a Mac; Linux machines shown greyed with their hotkey). Save bar only on settings pages, Save enabled only with changes.
+- v1 built and run on the PC from worktree D:\sb-flow (branch `flow`, not committed), owner-tested: needed a Windows Firewall allow for the new exe path to see the Mac. The visual overhaul is type-checked only.
+
+## 2026-12-10: Machines on the PC (uncommitted, on top of `unified` 38bdc02)
+- The tray app also listens for Linux "target" announcements on 47801 and keeps them by id in `machines.json` (name, IP, ports, last seen).
+- `kvm.json` `machines`: the Linux machines the PC's keyboard and mouse can switch to, each with its own hotkey. Settings → Machines lists what was heard (online = heard in the last 10 s) and turns them on. An old `deck`/`deck_hotkey` is moved into `machines` on load (as "Steam Deck", by IP until heard by id).
+- On connecting to a Linux machine the PC first sends `i <pc_id>` (its seat id). Builds, 20 PC tests pass; not tested against the Deck yet.
+
 ## Git state
 - Mac, branch `unified`: HEAD `ffa50c4` "Docs: record KVM toggles commits". Uncommitted: Mac → Deck (`KVM/Host.swift`, `Display/Viewer.swift`, edits in `Display/Screen.swift`, `KVM/KVM.swift`, `main.swift`, `softenc.c`, `build.sh`, `HIDHelper/main.cpp`) and these docs (2026-12-01). Awaiting owner review.
 - PC (`D:\Github\screenbridge`, branch `kvm-pc`): HEAD `2cdb740` "KVM: configurable iPad jump edge, mouse profile, raw-input fix". Untracked there: `docs/trailer-script.md`, `windows/bench-run.cmd`, `bench-run.vbs`. (`bench-run.*` are needed by the `sbrun` scheduled task.)

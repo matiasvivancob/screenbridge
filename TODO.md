@@ -29,8 +29,9 @@ Ordered roughly by value. Tick or delete items as they finish and mirror the res
 - [ ] Owner test: extra monitor at the MacBook's resolution; sharp (3024x1900, ~30 fps) or smooth (1936x1216, ~60 fps expected)? Re-measure with the Deck idle.
 - [x] Rebuild the PC app (2026-12-08).
 - [ ] Owner test PC → Deck (Ctrl+Shift+Alt+End).
-- [ ] PC → Deck: put it in the normal PC build, settings fields for `deck`/`deck_hotkey`, the Deck's extra monitor on a PC screen.
-- [ ] `kvm.json` on the Deck allows the Mac and the PC by IP, and the PC finds the Deck by IP, so both have to be edited on every network change (home: Mac .102, Deck .103, PC .97).
+- [x] PC → Deck in the normal PC build; Machines tab in settings (2026-12-10, uncommitted).
+- [ ] The Deck's extra monitor on a PC screen (Machines tab: which monitor shows it).
+- [ ] Owner test: the Deck shows up in the PC's Machines tab and the PC becomes its seat (`i <id>`); then the Mac's `hosts` entry is the only IP left to edit on network changes.
 - [ ] Deck: change the extra monitor's scale while the app runs (crash fix check). Drop the bundled SDL in `build.rs` once Bazzite has 3.4.20.
 - [ ] Deck: edges, clipboard, tray, autostart, settings.
 - [ ] Retry DMA-BUF in `share.py` after a KWin/PipeWire update; Mac → Deck frame loss over Wi-Fi.

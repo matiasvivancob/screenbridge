@@ -418,7 +418,7 @@ unsafe extern "system" fn key_proc(n: i32, w: WPARAM, l: LPARAM) -> LRESULT {
             } else {
                 h.phys.remove(&k.vkCode);
             }
-            let keys = { let c = cfg(); [c.hotkey.clone(), if c.deck.is_empty() { String::new() } else { c.deck_hotkey.clone() }] };
+            let keys: Vec<String> = { let c = cfg(); std::iter::once(c.hotkey.clone()).chain(c.machines.iter().map(|t| t.hotkey.clone())).collect() };
             for (i, key) in keys.iter().enumerate() {
                 let Some((mods, vk)) = parse_hotkey(key) else { continue };
                 if k.vkCode != vk || !enabled() {
@@ -432,7 +432,7 @@ unsafe extern "system" fn key_proc(n: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                     }
                 } else if mods.iter().all(|m| m.iter().any(|vk| h.phys.contains(vk))) {
                     h.hot = true;
-                    if i == 0 { switch(h) } else { to_deck(h) }
+                    if i == 0 { switch(h) } else { to_deck(h, i - 1) }
                     return Ok(true);
                 }
             }
@@ -589,7 +589,7 @@ pub(super) fn switch(h: &mut Hooks) {
 }
 
 /// The Deck hotkey: reconnects to the Deck, which gets the input once it answers (WM_DECK); or back to the PC.
-fn to_deck(h: &mut Hooks) {
+fn to_deck(h: &mut Hooks, target: usize) {
     let there = DECK.load(SeqCst);
     let mut cur = POINT::default();
     if REMOTE.load(SeqCst) {
@@ -605,10 +605,11 @@ fn to_deck(h: &mut Hooks) {
     unsafe { _ = GetCursorPos(&mut cur) };
     h.back_to = Some(cur);
     LAST_RX.store(now_ms(), SeqCst);
+    TARGET.store(target, SeqCst); // before DECK: the reader reads them in that order
     DECK_WAIT.store(true, SeqCst);
     DECK.store(true, SeqCst);
     CONNECTED.store(false, SeqCst);
-    klog("deck hotkey");
+    klog(&format!("hotkey for {}", cfg().machines.get(target).map_or("?", |t| &t.name)));
     reconnect("deck hotkey");
 }
 

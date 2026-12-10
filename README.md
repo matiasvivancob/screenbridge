@@ -28,11 +28,12 @@ Step by step, including the first-run approvals on both machines: [docs/INSTALL.
 
 ## Use
 
-1. Start ScreenBridge on the Mac (it lives in the menu bar) and on the PC (it lives in the tray).
-   They find each other and link up in the background; nothing is extended yet.
-2. The first time, click **Allow** on the Mac.
-3. Turn displays on: on the PC, double-click the tray icon (all on/off) or pick one in its menu; or pick one in the
-   Mac's menu bar.
+1. Start ScreenBridge on the Mac (it lives in the menu bar) and on the PC (tray icon plus its main window).
+   Nothing connects yet.
+2. On the PC's main window, pick the Mac under **Client** and press **Start sharing**. The first time, click
+   **Allow** on the Mac.
+3. The displays come on and the keyboard and mouse are shared. Turn single displays on or off from either menu;
+   **Stop sharing** ends it.
 
 The Mac's new displays appear on the PC's monitors. Arrange them in macOS System Settings → Displays.
 Turn a display off from either menu and the Mac removes it. The link itself costs about 2.5 MB of memory and no GPU.

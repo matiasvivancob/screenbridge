@@ -1,17 +1,23 @@
 # Using ScreenBridge
 
-## Background link and per-display toggles
+## Host, client and the main window (PC)
 
-ScreenBridge keeps one tiny connection to the Mac in the background (about 2.5 MB of private memory, nothing on the GPU,
-no windows). **Nothing is extended until you turn a display on.** Each display toggles on its own, from either computer,
-and the link survives toggling, the Mac sleeping and waking, and short network drops (displays that were on come back).
+**Nothing connects on its own.** The PC is the host: its monitors, keyboard and mouse. The main window (opens when you
+start ScreenBridge by hand, and from the tray) has a **Home** tab: pick the client (a Mac seen on the network) and press
+**Start sharing**. That links to that Mac, turns every enabled display on and shares the keyboard and mouse.
+**Stop sharing** turns all of it off. Linux machines (Steam Deck, server) are listed too; while sharing they take the
+keyboard and mouse with their hotkey (Machines tab). Their screens can't be shown on the PC yet.
+The other tabs (Displays, Layout, Keys, Clipboard, Machines) are the settings.
+
+While sharing, each display still toggles on its own from either computer, and the link survives the Mac sleeping and
+waking and short network drops (displays that were on come back).
 
 ## The tray icon (PC)
 
 | Action | Result |
 |---|---|
-| Double-click | All displays on, or all off if any is on (not connected: connect) |
-| Right-click / click | Menu: status, one checkable item per display, **Turn all displays on/off**, **Connect/Disconnect**, **Settings…**, **Start with Windows**, **Quit** |
+| Double-click | Open the main window |
+| Right-click / click | Menu: status, one checkable item per display while sharing, **Turn all displays on/off**, **Start sharing with <Mac>/Stop sharing**, **Open ScreenBridge…**, **Start with Windows**, **Quit** |
 | Hover | Current status |
 
 A balloon appears only when you need to act (click Allow on the Mac) or something failed, with the reason.

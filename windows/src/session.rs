@@ -24,9 +24,29 @@ pub fn discover(macs: Macs) {
     let Ok(sock) = UdpSocket::bind(("0.0.0.0", config::DISCOVERY_PORT)) else { return };
     let mut buf = [0u8; 2048];
     let mut saved = Instant::now() - Duration::from_secs(60);
+    let mut machines = config::load_machines();
+    let mut saved_m = Instant::now() - Duration::from_secs(60);
     loop {
         let Ok((n, from)) = sock.recv_from(&mut buf) else { continue };
         let Ok(v) = serde_json::from_slice::<Value>(&buf[..n]) else { continue };
+        if v["type"] == "target" {
+            // A Linux machine. Kept by id, so a new IP or name still finds it.
+            let Some(id) = v["id"].as_str().filter(|id| (1..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')) else { continue };
+            let port = |k: &str| v[k].as_u64().and_then(|p| u16::try_from(p).ok()).unwrap_or(0);
+            let m = config::Machine { id: id.into(), name: v["name"].as_str().unwrap_or("Linux").chars().take(64).collect(), ip: from.ip().to_string(), input: port("input"), screen: port("screen"), last_seen: config::unix_now() };
+            let changed = match machines.iter_mut().find(|x| x.id == m.id) {
+                Some(x) => config::Machine { last_seen: m.last_seen, ..std::mem::replace(x, m.clone()) } != m,
+                None => {
+                    machines.push(m);
+                    true
+                }
+            };
+            if changed || saved_m.elapsed() > Duration::from_secs(4) {
+                config::save_machines(&machines);
+                saved_m = Instant::now();
+            }
+            continue;
+        }
         if v["type"] != "announce" {
             continue;
         }
@@ -80,7 +100,8 @@ pub struct LinkState {
 }
 
 pub enum Command {
-    Connect,
+    /// Start sharing: connect and turn every enabled display on.
+    Start,
     Disconnect,
     Toggle(usize, bool),
     SetAll(bool),
@@ -103,14 +124,19 @@ enum Outcome {
 /// The link thread. `notify` is called after every state change.
 pub fn run(macs: Macs, cmds: Receiver<Command>, state: Shared, notify: impl Fn()) {
     let cursors = Arc::new(CursorStore::default());
-    let mut connect = Config::load().auto_connect;
+    // Never at startup: the link comes up only when the user starts sharing.
+    let mut connect = false;
     // Displays the user had on, restored after a reconnect (Mac woke from sleep, network blip).
     let mut remembered: HashSet<usize> = HashSet::new();
     loop {
         if !connect {
             set(&state, &notify, Status::Off, true);
             match cmds.recv_timeout(Duration::from_millis(500)) {
-                Ok(Command::Connect) => connect = true,
+                Ok(Command::Start) => {
+                    connect = true;
+                    // Restored as "what was on before", which turns them all on once linked.
+                    remembered = Config::load().displays.iter().enumerate().filter(|(_, d)| d.enabled).map(|(i, _)| i).collect();
+                }
                 Ok(Command::Quit) | Err(mpsc::RecvTimeoutError::Disconnected) => return,
                 _ => {}
             }
@@ -130,7 +156,7 @@ pub fn run(macs: Macs, cmds: Receiver<Command>, state: Shared, notify: impl Fn()
                             break;
                         }
                         Ok(Command::Quit) | Err(mpsc::RecvTimeoutError::Disconnected) => return,
-                        Ok(Command::Connect) => break,
+                        Ok(Command::Start) => break,
                         _ => {}
                     }
                 }
@@ -227,7 +253,7 @@ fn link_once(macs: &Macs, cmds: &Receiver<Command>, state: &Shared, notify: &imp
                 balloon(state, notify, "Approve on the Mac", &format!("Click Allow on {mac_name}."));
             }
             Ok(Some(v)) if v["type"] == "denied" => {
-                balloon(state, notify, "ScreenBridge", &format!("{mac_name} didn't allow this PC. Choose Connect in the tray menu to ask again."));
+                balloon(state, notify, "ScreenBridge", &format!("{mac_name} didn't allow this PC. Start sharing again to ask again."));
                 return Outcome::Denied;
             }
             _ if asked.elapsed() > Duration::from_secs(120) => {
