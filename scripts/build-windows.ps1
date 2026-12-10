@@ -8,6 +8,7 @@ $target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { "$root\win
 $exe = "$target\release\screenbridge.exe"
 
 Write-Host "Building ScreenBridge $version (Windows app)..."
+$env:SB_RELEASE_VERSION = $version # a release build, not "-dev" (see windows\build.rs)
 Push-Location "$root\windows"
 try { cargo build --release; if ($LASTEXITCODE) { throw "cargo build failed" } } finally { Pop-Location }
 

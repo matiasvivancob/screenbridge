@@ -24,6 +24,8 @@ const ID_LINK: usize = 5;
 const ID_KVM: usize = 6;
 const ID_RESTART: usize = 7;
 const WM_RESTART: u32 = WM_APP + 3;
+const ID_UPDATE: usize = 8;
+const ID_CHANNEL_BASE: usize = 90; // + 0 stable, 1 testing, 2 off
 static TRAY: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 const ID_DISPLAY_BASE: usize = 100;
 
@@ -87,6 +89,7 @@ pub fn run() {
         crate::kvm::start(move || {
             _ = PostMessageW(Some(HWND(h as _)), WM_STATUS, WPARAM(0), LPARAM(0));
         });
+        crate::update::start(restart);
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -196,14 +199,18 @@ pub fn restart() {
     }
 }
 
-/// A fresh process takes over once this one is gone.
+/// A fresh process takes over once this one is gone. After an update that is the new exe at the same path.
 fn relaunch() {
     shutdown();
-    if let Ok(exe) = std::env::current_exe() {
-        let _ = std::process::Command::new(exe).arg("--restart").spawn();
-    }
+    let _ = std::process::Command::new(crate::update::exe()).arg("--restart").spawn();
     unsafe { PostQuitMessage(0) };
 }
+
+const CHANNELS: [(crate::config::Channel, &str); 3] = [
+    (crate::config::Channel::Stable, "Install stable releases automatically"),
+    (crate::config::Channel::Testing, "Install testing releases (pre-releases) too"),
+    (crate::config::Channel::Off, "Don't install automatically"),
+];
 
 fn autostart() -> bool {
     unsafe { RegGetValueW(HKEY_CURRENT_USER, RUN_KEY, w!("ScreenBridge"), RRF_RT_REG_SZ, None, None, None).is_ok() }
@@ -260,6 +267,17 @@ unsafe fn show_menu(hwnd: HWND) {
         _ = AppendMenuW(m, MF_STRING, ID_SETTINGS, w!("Settings…"));
         _ = AppendMenuW(m, MF_STRING | if autostart() { MF_CHECKED } else { MF_UNCHECKED }, ID_AUTOSTART, w!("Start with Windows"));
         _ = AppendMenuW(m, MF_STRING, ID_RESTART, w!("Restart ScreenBridge (PC and Mac)"));
+        _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
+        let channel = crate::config::Config::load().update_channel;
+        let updates = CreatePopupMenu().unwrap();
+        let note = crate::update::status_text();
+        _ = AppendMenuW(updates, MF_STRING | MF_GRAYED, 0, &HSTRING::from(if note.is_empty() { "Not checked yet".into() } else { note }));
+        _ = AppendMenuW(updates, MF_STRING, ID_UPDATE, w!("Check for updates"));
+        _ = AppendMenuW(updates, MF_SEPARATOR, 0, None);
+        for (i, (c, name)) in CHANNELS.iter().enumerate() {
+            _ = AppendMenuW(updates, MF_STRING | if *c == channel { MF_CHECKED } else { MF_UNCHECKED }, ID_CHANNEL_BASE + i, &HSTRING::from(*name));
+        }
+        _ = AppendMenuW(m, MF_POPUP, updates.0 as usize, &HSTRING::from(format!("ScreenBridge {}", crate::update::VERSION)));
         _ = AppendMenuW(m, MF_STRING, ID_QUIT, w!("Quit ScreenBridge"));
 
         let mut p = POINT::default();
@@ -279,6 +297,13 @@ unsafe fn show_menu(hwnd: HWND) {
                     std::thread::sleep(std::time::Duration::from_millis(200)); // let the line go out
                 }
                 relaunch();
+            }
+            ID_UPDATE => crate::update::check_now(),
+            id if (ID_CHANNEL_BASE..ID_CHANNEL_BASE + CHANNELS.len()).contains(&id) => {
+                let mut c = crate::config::Config::load();
+                c.update_channel = CHANNELS[id - ID_CHANNEL_BASE].0;
+                let _ = c.save();
+                crate::update::check_now();
             }
             ID_QUIT => {
                 shutdown();

@@ -10,6 +10,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let pointer = Pointer()
     lazy var gestures = Gestures(pointer: pointer)
     let host = KVMHost()
+    let updater = Updater()
     var status = "Waiting for a PC"
 
     func applicationDidFinishLaunching(_ note: Notification) {
@@ -35,6 +36,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         host.busy = { [weak self] in self?.kvm.onPC == true }
         host.reverseWheel = { [weak self] in self?.pointer.reverseScroll == true }
         host.start()  // after gestures: the newer tap sees events first
+        updater.onInstalled = { Self.relaunch() }
+        updater.start()
     }
 
     func setIcon(active: Bool) {
@@ -162,15 +165,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         login.state = SMAppService.mainApp.status == .enabled ? .on : .off
         menu.addItem(login)
         menu.addItem(.separator())
-        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "dev"
-        let about = NSMenuItem(title: "ScreenBridge \(version) · \(agent.name)", action: nil, keyEquivalent: "")
-        about.isEnabled = false
+        let about = NSMenuItem(title: "ScreenBridge \(Updater.version) · \(agent.name)", action: nil, keyEquivalent: "")
+        let usub = NSMenu()
+        let note = NSMenuItem(title: updater.status, action: nil, keyEquivalent: "")
+        note.isEnabled = false
+        usub.addItem(note)
+        usub.addItem(withTitle: "Check for Updates", action: #selector(checkUpdates), keyEquivalent: "").target = self
+        usub.addItem(.separator())
+        for c in Updater.Channel.allCases {
+            let i = NSMenuItem(title: c.title, action: #selector(pickChannel(_:)), keyEquivalent: "")
+            i.target = self
+            i.representedObject = c.rawValue
+            i.state = updater.channel == c ? .on : .off
+            usub.addItem(i)
+        }
+        about.submenu = usub
         menu.addItem(about)
         menu.addItem(withTitle: "Restart ScreenBridge (Mac and PC)", action: #selector(restartBoth), keyEquivalent: "").target = self
         menu.addItem(withTitle: "Quit ScreenBridge", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
     }
 
     @objc func stopSession() { agent.stop() }
+    @objc func checkUpdates() { updater.check(manual: true) }
+
+    @objc func pickChannel(_ sender: NSMenuItem) {
+        guard let c = (sender.representedObject as? String).flatMap(Updater.Channel.init(rawValue:)) else { return }
+        updater.channel = c
+        updater.check(manual: true)
+    }
 
     /// Sockets are pinned when they are created, so the app restarts to apply the new interface; the PC reconnects by itself.
     @objc func pickNetwork(_ sender: NSMenuItem) {

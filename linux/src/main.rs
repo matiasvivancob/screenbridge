@@ -4,6 +4,7 @@
 //!   screenbridge --on             same, and turn every display on once linked
 //!   screenbridge --view PORT N    one bare viewer on monitor N, for testing with tools/test_sender.py
 //! Add --windowed to --view for a window. SB_VERBOSE=1 prints statistics. Settings: ~/.config/ScreenBridge/config.json
+//! Updates itself from GitHub releases at start and hourly (windows/src/update.rs); to check now, restart the service.
 
 #[path = "../../windows/src/config.rs"]
 #[allow(dead_code)]
@@ -16,6 +17,9 @@ mod kvm;
 #[allow(dead_code)]
 mod session;
 mod share;
+#[path = "../../windows/src/update.rs"]
+#[allow(dead_code)]
+mod update;
 mod video;
 mod viewer;
 
@@ -49,8 +53,15 @@ fn main() {
         return;
     }
 
+    println!("ScreenBridge {}", update::VERSION);
     kvm::start();
     let (cmd, cmds) = mpsc::channel();
+    let quit = cmd.clone();
+    update::start(move || {
+        let _ = quit.send(session::Command::Quit); // the Mac drops this machine's displays cleanly
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        update::reexec();
+    });
     let macs = session::Macs::default();
     let state = session::new_state();
     let (m, s, c) = (macs.clone(), state.clone(), cmd.clone());

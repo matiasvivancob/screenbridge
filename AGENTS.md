@@ -61,6 +61,12 @@ One native app per machine that extends the Mac's screens onto a Windows PC and 
 - **Stats log:** create `%APPDATA%\screenbridge\bench.txt` on the PC and per-second stats append to `bench.csv` (fps, encode ms, lost packets per display). Delete `bench.txt` afterwards.
 - No automated tests exist. Verify by running the app. Typecheck/build after a series of changes.
 
+## Releases and self-update (2026-12-10, not yet live)
+- Every app checks GitHub releases at start and hourly (`windows/src/update.rs` for PC + Linux, `mac/Sources/Updater.swift`). Channel: stable = normal releases, testing = pre-releases too, off. PC/Mac: Updates submenu under the version line; Linux: `update_channel` in `config.json`, restart the service to check now.
+- A newer release is built from its tagged source on the machine itself (cargo / `mac/build.sh --dev`, low priority), swapped in place of the running binary (old copy kept as `*.old`, Mac: `~/Library/Caches/ScreenBridge/update/previous.app`) and restarted. Logs: `update.log` in the settings folder, Mac `~/Library/Logs/ScreenBridge-update.log`.
+- To release: set `VERSION` (e.g. `0.3.0`, or `0.4.0-beta.1` for testing), commit, tag `v<VERSION>`, push the tag, `gh release create v<VERSION>` (add `--prerelease` for testing). The updater stamps the tag's version into the build, so a mismatched `VERSION` can't loop. Never downgrades.
+- Hand builds report `<VERSION>-dev` and are replaced only by a higher version number. The Mac's root input helper keeps its old copy until a reboot.
+
 ## Gotchas that already cost time
 - **Port 47812 clash:** the old LaunchDaemon `com.matias.vhid-bridge` (plist still in `/Library/LaunchDaemons`) holds the port if enabled. It is now `disabled`. If mouse/keyboard/iPad stop working while screens still stream, check `pgrep -fl vhid-bridge` first. The app retries silently (no log) when the bind fails.
 - Fast relaunches make macOS refuse virtual displays ("refused to create the virtual display"); a clean restart fixes it. Also happens when the built-in screen is asleep (ghost displays linger): run `caffeinate -u -t 2`, then relaunch.

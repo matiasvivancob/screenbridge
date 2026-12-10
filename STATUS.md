@@ -1,6 +1,6 @@
 # STATUS.md
 
-Last updated: 2026-12-08. Update this whenever state changes.
+Last updated: 2026-12-10. Update this whenever state changes.
 
 ## Git state
 - Mac, branch `unified`: HEAD `ffa50c4` "Docs: record KVM toggles commits". Uncommitted: Mac → Deck (`KVM/Host.swift`, `Display/Viewer.swift`, edits in `Display/Screen.swift`, `KVM/KVM.swift`, `main.swift`, `softenc.c`, `build.sh`, `HIDHelper/main.cpp`) and these docs (2026-12-01). Awaiting owner review.
@@ -70,6 +70,10 @@ Mouse/keyboard/iPad dead, screens fine, even after reboot. Cause: old LaunchDaem
 - 2026-12-08: the PC had been running a build from 2026-10-22; owner rebuilt `target\release` from the current checkout (15:37 local). Building over ssh fails (`cargo.exe`: "punto de montaje no confiable"); build from a PC terminal. IPs now: Mac .96, PC .97, Deck .110 (ssh alias `steamdeck` still says .69). PC `kvm.json` got `"deck": "192.168.1.110"`, Deck `kvm.json` hosts .96/.97 (backups `*.bak-20261208`). Deck app started with `systemd-run --user --unit=screenbridge` so it outlives ssh.
 - Unexplained: the Mac log shows `e 0.5` then `l` at 22:18:41 and 22:18:52 around that test; probably the Mac hotkey (Home), not confirmed.
 - Deck `KillUserProcesses=true`: over ssh the app lives only as long as the ssh session. No autostart yet. Mac→Deck video frame loss: postponed (Wi-Fi).
+
+## 2026-12-10: self-update from GitHub releases (uncommitted, branch `updates`; see AGENTS.md "Releases and self-update")
+- PC + Linux updater type-checked (PC for x86_64-pc-windows-msvc) and its version rules unit-tested; release lookup checked live against GitHub (finds v0.2.0). Mac `Updater.swift` not compiled yet. Nothing run on a real machine; no release made.
+- The only stable release on GitHub is the old v0.2.0, so the first release must be ≥ 0.3.0.
 
 ## Known weak spots (start the bug hunt here)
 0. Mac wired adapter `en11` is a USB 10/100 LAN dongle (100 Mbit max, not a cable fault). A gigabit adapter would help video and jitter.

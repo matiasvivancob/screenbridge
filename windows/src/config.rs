@@ -40,6 +40,20 @@ pub struct Config {
     pub speed: bool,
     pub low_latency_rc: bool,
     pub cursor_overlay: bool,
+    /// Which GitHub releases this machine installs by itself (update.rs).
+    pub update_channel: Channel,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Channel {
+    /// Normal releases only.
+    #[default]
+    Stable,
+    /// Pre-releases too.
+    Testing,
+    /// Only when asked from the menu.
+    Off,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -128,6 +142,7 @@ impl Default for Config {
             speed: false,
             low_latency_rc: false, // ~7 ms vs 9.5 ms Mac encode (STATUS 2026-11-15)
             cursor_overlay: true,
+            update_channel: Channel::Stable,
         }
     }
 }

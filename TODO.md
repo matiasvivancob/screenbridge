@@ -2,6 +2,12 @@
 
 Ordered roughly by value. Tick or delete items as they finish and mirror the result in `STATUS.md`.
 
+## Self-update (2026-12-10)
+- [ ] Build the Mac app once with `Updater.swift` and try Check for Updates against a test pre-release on the testing channel.
+- [ ] First release v0.3.0 from `unified`; watch each machine's update log.
+- [ ] Linux: confirm the user service survives the in-place restart (exec keeps the pid) and that cargo is found inside the distrobox.
+- [ ] PC: watch for a Defender detection on the self-replace; if it comes, add a folder exclusion for the exe's folder.
+
 ## Stabilise (the current goal: exhaustive bug hunt, e.g. by GPT)
 - [ ] Review `mac/Sources/KVM/KVM.swift` (431 lines): thread safety between the socket thread, main queue and timers; session/lease/heartbeat teardown; `startTrip`/`ucChanged`/`end` races; fd lifetime (`wq`, `fd`); partial-line handling in `read`.
 - [ ] Review PC `windows/src/kvm.rs` (branch `kvm-pc`): hook thread state (`HOOKS`, `REMOTE`, `CONNECTED`), park/delta logic, stuck keys/buttons on disconnect, `ipad_push`, reconnect.

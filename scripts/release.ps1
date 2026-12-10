@@ -24,7 +24,7 @@ if ($macHost) {
     Run "copy sources" { scp -q -r "$root\mac" "${macHost}:$remote/" }
     Run "copy VERSION" { scp -q "$root\VERSION" "${macHost}:$remote/" }
     Run "copy icon" { scp -q "$root\assets\icon.png" "${macHost}:$remote/assets/" }
-    Run "Mac build" { ssh $macHost "cd $remote && rm -rf mac/build && sh mac/build.sh" }
+    Run "Mac build" { ssh $macHost "cd $remote && rm -rf mac/build && SB_RELEASE_VERSION=$version sh mac/build.sh" }
     Run "copy dmg and zip back" { scp -q "${macHost}:$remote/mac/build/ScreenBridge-$version.dmg" "${macHost}:$remote/mac/build/ScreenBridge-$version-mac.zip" "$dist\" }
 } else {
     Write-Host "SB_MAC_HOST not set: skipping the Mac build (run 'sh mac/build.sh' on a Mac)."

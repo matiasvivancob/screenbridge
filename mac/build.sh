@@ -8,7 +8,8 @@ set -e
 cd "$(dirname "$0")"
 DEV=${DEV:-0}
 for arg in "$@"; do [ "$arg" = "--dev" ] && DEV=1; done
-VERSION=$(tr -d '[:space:]' < ../VERSION)
+# The updater (Sources/Updater.swift) passes the release it is building; a hand build is VERSION + "-dev".
+VERSION=${SB_RELEASE_VERSION:-$(tr -d '[:space:]' < ../VERSION)-dev}
 APP=build/ScreenBridge.app
 BREW=/opt/homebrew
 # Karabiner VirtualHIDDevice client headers for the input helper, pinned to the driver release in use (1.8.0).

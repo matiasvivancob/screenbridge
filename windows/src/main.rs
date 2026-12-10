@@ -13,6 +13,7 @@ mod priority;
 mod session;
 mod settings;
 mod tray;
+mod update;
 mod video;
 mod viewer;
 
