@@ -208,6 +208,7 @@ def portal():
     except Exception as e:
         print("share: keeps its resolution:", repr(e), file=sys.stderr, flush=True)
     tries = [40]
+    sized = sized_ref
 
     def own_screens():
         """Run from the main loop once the video runs: GNOME only adds the virtual monitor ("Meta-0") when its stream
@@ -238,11 +239,16 @@ def portal():
     def source():
         _, fds = bus.call_with_unix_fd_list_sync(name, path, cast, "OpenPipeWireRemote", GLib.Variant("(oa{sv})", (session, {})), None, 0, -1, None, None)
         # Plain memory: negotiating DMA-BUF with KWin 6.6 / PipeWire 1.4 fails most of the time ("unhandled format").
-        return f"pipewiresrc fd={fds.get(0)} path={r['streams'][0][0]} do-timestamp=true ! video/x-raw,format=BGRx"
+        caps = "video/x-raw,format=BGRx"
+        # GNOME makes its virtual monitor the size the stream asks for (1280x720 otherwise); KDE's is fixed (fit()).
+        if kind == 4 and sized[0] and before and before[0] == "gnome" and len(sys.argv) > 5:
+            caps += f",width={sys.argv[3]},height={sys.argv[4]},framerate=60/1"
+        return f"pipewiresrc fd={fds.get(0)} path={r['streams'][0][0]} do-timestamp=true ! {caps}"
 
     return source
 
 
+sized_ref = [True]  # cleared if the desktop won't take the viewer's size
 TEST = "videotestsrc is-live=true ! video/x-raw,format=BGRx,width=2560,height=1600,framerate=60/1"
 source = (lambda: TEST) if os.getenv("SB_SHARE_TEST") else portal()
 tries = 20
@@ -266,7 +272,10 @@ def start():
 def error(bus, m):
     global tries
     why = m.parse_error()[0].message
-    if "unhandled format" not in why or not tries:
+    if "negotiat" in why.lower() and sized_ref[0]:
+        print("share: can't take the viewer's size:", why, file=sys.stderr, flush=True)
+        sized_ref[0] = False
+    elif "unhandled format" not in why or not tries:
         fail(why)
     # pipewiresrc 1.4 can't follow a change of resolution: start over.
     tries -= 1
