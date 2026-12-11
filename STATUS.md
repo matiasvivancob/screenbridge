@@ -2,6 +2,16 @@
 
 Last updated: 2026-12-10. Update this whenever state changes.
 
+## 2026-12-11: Mac encode latency (worktree `wt-encode`, uncommitted; PC/Linux type-checked, Swift not compiled, nothing run)
+- Why: real use (M1 Pro, 3 displays, HEVC, speed priority) measured `enc` p50 10.8-12.8 / p95 15-17 ms, ~85% of capture→present; vtbench alone gets 1440p to ~8.5 ms.
+- Send queue (pref `enc.sendq`, default on): the VideoToolbox output callback stamps `t_encoded` and hands the sample buffer to a serial per-display queue; Annex-B copy, packetizing, FEC, pacer and probe run there. New `send` column in `latency display N` (encoder output → last datagram handed to the socket, queue wait included); `back`/`net` now also hold that wait.
+- Colour (pref `enc.color`, default on): capture asks ScreenCaptureKit for sRGB + BT.709 matrix (what the PC viewer's video processor assumes), and the encoder gets ColorPrimaries/TransferFunction/YCbCrMatrix copied from capture's buffer tags (first frame, then every 300th). Log: `display N: capture 420v WxH, IOSurface yes, colour …; encoder tagged to match`. Buffers already go in straight (IOSurface, no copy).
+- Refinement: `enc.refine` is now a count (default 1, was 2; old bool true = 1, false = 0); `enc.refine.yield` (default on) holds a refinement for up to 1 s while another display is encoding motion.
+- Inactive cap: `cap.away` (ms, default 500, was a fixed 3 s) before a display the pointer left drops to `cap.inactive` fps.
+- 120 fps: code path checked (viewer `F120` → virtual display mode, SCK interval, ExpectedFrameRate, PTS timescale); nothing found broken. New log `display N: mode WxH at R Hz (asked F)` 1 s after each mode change shows whether macOS really runs 120 Hz. PC: fps 0 = "Auto" (global radio and per-display menu): 120 on a monitor refreshing at ≥119 Hz, else 60 (`config::resolve_fps`, `refresh_hz`); default unchanged (60).
+- Slices: VideoToolbox has no sub-frame/slice output (one callback per whole frame); `MaxH264SliceBytes` only splits the bitstream. Nothing to implement.
+- Expected (estimates, unmeasured): send queue −0.3 ms p50 and up to −2..5 ms p95 on frames that follow a keyframe/refine; colour 0 to −4 ms p50 if capture's tags differed (the log line tells); refine/yield mainly fewer 40 Mbit/s peaks and max spikes; `cap.away` helps the active display's p95 only while side displays animate.
+
 ## 2026-12-11: stale machines cleanup (0.3.0-beta.6)
 - Found on the PC: machines.json had 11 "Brellias-Server" ids (old builds gave the server a new id per start; since beta.3 it is stable, from /etc/machine-id) and kvm.json had the Deck twice (`""` id with the hotkey from the old `deck` setting, plus "bazzite" with the real id) and the server pinned to an old id. The PC was still running the D:\sb-flow test build (0.3.0-beta.2-dev), which predates the beta.3 merge.
 - `config::fix_targets` (called from `merge_machines` on every announcement): kvm.json entries follow renamed ids, an id-less entry takes the id of the machine heard at its IP, names/addresses follow machines.json, one entry per id (an empty hotkey takes the duplicate's). Test `fix_targets_folds_old_deck_and_renames`.
