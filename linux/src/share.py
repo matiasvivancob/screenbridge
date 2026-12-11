@@ -242,7 +242,7 @@ def portal():
         caps = "video/x-raw,format=BGRx"
         # GNOME makes its virtual monitor the size the stream asks for (1280x720 otherwise); KDE's is fixed (fit()).
         if kind == 4 and sized[0] and before and before[0] == "gnome" and len(sys.argv) > 5:
-            caps += f",width={sys.argv[3]},height={sys.argv[4]},framerate=60/1"
+            caps += f",width={sys.argv[3]},height={sys.argv[4]}"  # a fixed framerate here fails to negotiate
         return f"pipewiresrc fd={fds.get(0)} path={r['streams'][0][0]} do-timestamp=true ! {caps}"
 
     return source
@@ -272,7 +272,7 @@ def start():
 def error(bus, m):
     global tries
     why = m.parse_error()[0].message
-    if "negotiat" in why.lower() and sized_ref[0]:
+    if sized_ref[0] and any(s in why.lower() for s in ("negotiat", "no more input formats")):
         print("share: can't take the viewer's size:", why, file=sys.stderr, flush=True)
         sized_ref[0] = False
     elif "unhandled format" not in why or not tries:
