@@ -88,7 +88,7 @@ because UDP has no acknowledgement):
 | `K` | send a keyframe (decoder lost sync or the user chose Refresh). Repeated after 200 ms, 400 ms, then every 800 ms while none arrives; never while a keyframe is still arriving |
 | `R<frame_id>` | lost something, but the decoder holds acknowledged long-term references: send an LTR refresh (Mac without LTR on that display: a keyframe). Same timing as `K`; the first two requests after a loss are `R`, then `K` |
 | `A<frame_id>` | the decoder took frame `frame_id`, which had flags bit4 (LTR frame) |
-| `X<bits>` | what this viewer supports, repeated with the settings: bit0 FEC parity (kind `0x04`), bit1 LTR acks and refresh. PC and Linux send `X3` |
+| `X<bits>` | what this viewer supports, repeated with the settings: bit0 FEC parity (kind `0x04`), bit1 LTR acks and refresh, bit2 cursor state v2 (kind `0x05`, "Local predicted pointer"). PC sends `X7` (`X3` with kvm.json `local_cursor` false), Linux `X3` |
 | `T<frame_id> <t_capture_us> <t_encoded_us> <rx_us> <dec_us> <pres_us>` | latency probe reply, below |
 | `B<mbps>` | bitrate, 1–200 |
 | `C264` / `C265` / `CAV1` / `CVP9` | codec |
@@ -119,6 +119,7 @@ A packet whose chunk count is 0 carries no video. The first payload byte is the 
 | `0x02` cursor state | 9 bytes, see below |
 | `0x03` latency probe | 16 bytes: `t_capture_us` u64 BE, `t_encoded_us` u64 BE |
 | `0x04` FEC parity | see "Loss recovery" |
+| `0x05` cursor state v2 | 29 bytes, see "Local predicted pointer"; sent instead of `0x02` to viewers that announced `X` bit2 |
 
 Receivers ignore unknown kinds.
 
@@ -241,6 +242,43 @@ pointer as hidden if it has heard nothing for 1 second.
 128×128. `hx`,`hy` is the hotspot inside the image. `id` (u16) changes whenever the pointer image changes. The Mac sends
 the current shape on `welcome` and again on every change. The PC keeps recent shapes by id and draws the one named in
 the latest state; until the named shape has arrived it keeps drawing the previous one.
+
+## Local predicted pointer (cursor state v2)
+
+With the overlay on, the pointer still waits for: PC → TCP → Mac `MovePacer` (2–8 ms) → HID helper → macOS → the
+4 ms position timer → UDP → the next present. While the PC drives the Mac it instead draws the pointer where its own
+moves put it, and the Mac's reports only correct it.
+
+**Move numbering (no change on the KVM wire).** Both ends count the `m` lines of the current KVM connection from 1:
+the PC each line it wrote, the Mac each line it read (also lines it dropped, e.g. outside a session). TCP keeps them
+in step; a new connection starts both at 0.
+
+**Kind `0x05`** (only to viewers that sent `X` with bit2; integers big-endian; 30 bytes with the kind byte):
+
+| Bytes | Field |
+|---|---|
+| 0 | kind `0x05` |
+| 1 | flags: bit0 visible, bit1 on *this* display (as `0x02`), bit2 **driven**: the PC's moves drive the Mac pointer now (KVM session, not on the iPad / Universal Control, no iPad trip; set 30 ms after `e` so the entry warp has landed) |
+| 2–9 | seq, x, y, shape: as `0x02` |
+| 10–13 | moves, u32: `m` lines the Mac had read when it sampled the position. Their motion is in x,y or in pending |
+| 14–17 | pending x, y, i16 each, 1/16 Mac point: motion read but not yet given to the pointer (`MovePacer` backlog) |
+| 18–19 | gain, u16: the Mac's estimate of Mac points per PC count, ×1024 (`kvm.gain` × macOS's linear scaling) |
+| 20–23 | this display's origin, i16 x, y: Mac global points (as in `g`) |
+| 24–27 | this display's size, u16 w, h: Mac points |
+| 28–29 | scale, u16: stream pixels per point ×256 |
+
+The Mac reads the position first, then the counter and pending motion, so a move submitted in between shows up late,
+never twice. While driven it also sends a heartbeat every 250 ms to displays the pointer is not on, so every viewer
+knows its place and the pointer.
+
+**PC.** predicted = clamp(report + pending + gain × correction × each move numbered after `moves`), in Mac global
+points, applying the moves one at a time and keeping the point on the Mac's displays (the `g` rects) like macOS does.
+Each viewer draws the sprite if the prediction lies on its display, so the pointer changes viewer as soon as it
+crosses. A report about moves the PC hasn't sent (another connection) or older than the PC's last report is ignored.
+A correction under 24 points is blended in over ~10 ms; larger ones (the Mac's own mouse, a warp) jump. The gain
+correction is learned per speed bucket from successive reports away from screen edges (0.5–2×). Not driven, no
+report for 600 ms, or KVM not on the Mac: no prediction, the viewer draws the Mac's position as before. An old Mac
+ignores bit2 and keeps sending `0x02`: nothing changes.
 
 ## KVM (TCP 47812 on the Mac)
 

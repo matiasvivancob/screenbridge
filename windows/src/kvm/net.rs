@@ -56,7 +56,11 @@ pub(super) fn reader() {
         {
             let _ = s.set_nodelay(true);
             let _ = s.set_write_timeout(Some(Duration::from_secs(2))); // a stuck Mac fails the write, not the sender
-            *STREAM.lock().unwrap() = Some(Arc::new(w));
+            {
+                let mut st = STREAM.lock().unwrap();
+                *st = Some(Arc::new(w));
+                STREAM_GEN.fetch_add(1, SeqCst); // the Mac counts `m` lines per connection: so do we
+            }
             LAST_RX.store(now_ms(), SeqCst);
             if deck != DECK.load(SeqCst) {
                 klog("switched while connecting");
@@ -124,6 +128,7 @@ pub(super) fn on_line(line: &str) {
     } else if let Some(f) = line.strip_prefix("x ").and_then(|f| f.parse::<f64>().ok()).filter(|f| (0.0..=1.0).contains(f)) {
         post_hook(WM_RETURN, (f * 1e6) as usize);
     } else if let Some(g) = line.strip_prefix("g ") {
+        PREDICT.lock().unwrap().rects = pointer::parse_geometry(g);
         let mut st = STATE.lock().unwrap();
         if st.mac_geo != g {
             st.mac_geo = g.to_owned();
@@ -169,8 +174,13 @@ pub(super) fn for_mac(ev: &KvmEvent) -> bool {
 
 pub(super) fn sender(rx: Receiver<KvmEvent>) {
     let mut line = String::with_capacity(64);
+    let mut seen = 0u64;
     for ev in rx {
-        let Some(s) = STREAM.lock().unwrap().clone() else { continue };
+        let (s, generation) = {
+            let st = STREAM.lock().unwrap();
+            let Some(s) = st.clone() else { continue };
+            (s, STREAM_GEN.load(SeqCst))
+        };
         if for_mac(&ev) && DECK.load(SeqCst) {
             continue; // queued before the switch
         }
@@ -182,6 +192,9 @@ pub(super) fn sender(rx: Receiver<KvmEvent>) {
             let _ = s.shutdown(Shutdown::Both);
         } else {
             bench_send(line.len(), motion);
+            if let KvmEvent::Motion(dx, dy) = ev {
+                moved(dx, dy, generation, &mut seen);
+            }
         }
     }
 }
@@ -245,6 +258,7 @@ pub(super) fn flusher() {
             poll = Instant::now();
             poll_files(&mut seen);
             bench_flush();
+            cursor_bench();
             let d = on_default_desktop();
             if d && !desk {
                 // unlocked: same as after sleep

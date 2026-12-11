@@ -25,12 +25,16 @@ final class CursorFeed: @unchecked Sendable {
     private var fast = true            // 4 ms while the pointer moves, 50 ms after a second of stillness
     private var movedAt: UInt64 = 0
     private var entries: [ObjectIdentifier: Entry] = [:]
+    private var v2: Set<ObjectIdentifier> = []  // screens whose viewer announced cursor state v2 (`X` bit 2)
     private let visibility: (@convention(c) () -> boolean_t)?
 
     private struct State: Equatable {
         let x: Int16, y: Int16
         let visible: Bool, onDisplay: Bool
         let shape: UInt16
+        // v2 only (zero for v1 viewers, so they see no extra packets):
+        var moves: UInt32 = 0, pendX: Int16 = 0, pendY: Int16 = 0
+        var driven = false
     }
 
     private final class Entry {
@@ -75,6 +79,15 @@ final class CursorFeed: @unchecked Sendable {
         }
     }
 
+    /// The viewer of `screen` does (not) take cursor state v2, kind 0x05 (docs/PROTOCOL.md).
+    func setV2(_ screen: Screen, _ on: Bool) {
+        let key = ObjectIdentifier(screen)
+        q.async {
+            if on { self.v2.insert(key) } else { self.v2.remove(key) }
+            self.entries[key]?.last = nil  // resend at once in the new format
+        }
+    }
+
     func unregister(_ screen: Screen) {
         let key = ObjectIdentifier(screen)
         q.async {
@@ -108,27 +121,49 @@ final class CursorFeed: @unchecked Sendable {
         let shape = shapeID
         shapeLock.unlock()
         let now = DispatchTime.now().uptimeNanoseconds
+        // Read after the position: a move submitted in between then shows up late, never twice.
+        let ack = v2.isEmpty ? nil : Optional(PointerAck.snapshot())
         var moved = false
         for entry in entries.values where entry.enabled {
             guard let screen = entry.screen else { entry.enabled = false; continue }
             let bounds = CGDisplayBounds(screen.display.displayID)
             let scale = bounds.width > 0 ? CGFloat(screen.w) / bounds.width : 1 // points -> streamed pixels (Retina)
-            let state = State(x: coordinate((location.x - bounds.origin.x) * scale), y: coordinate((location.y - bounds.origin.y) * scale),
+            var state = State(x: coordinate((location.x - bounds.origin.x) * scale), y: coordinate((location.y - bounds.origin.y) * scale),
                               visible: visible, onDisplay: bounds.contains(location), shape: shape)
+            let isV2 = v2.contains(ObjectIdentifier(screen))
+            if isV2, let ack {
+                state.moves = ack.moves
+                state.pendX = coordinate(CGFloat(ack.pend.0 * 16))
+                state.pendY = coordinate(CGFloat(ack.pend.1 * 16))
+                state.driven = ack.driven
+            }
             if state != entry.last { moved = true }
             if entry.last?.onDisplay == true && !state.onDisplay { entry.leavePackets = 3 }
             if state.onDisplay { entry.leavePackets = 0 }
-            let heartbeat = state.onDisplay && now - entry.sentAt >= 250_000_000
+            // v2: every display hears the pointer while the PC drives it, so each viewer knows where it is.
+            let heartbeat = (state.onDisplay || state.driven) && now - entry.sentAt >= 250_000_000
             guard state != entry.last || heartbeat || entry.leavePackets > 0 else { continue }
             entry.seq &+= 1
             var p = [UInt8](repeating: 0, count: HDR)
-            p.reserveCapacity(HDR + 10)
-            p.append(0x02)
-            p.append(UInt8((state.visible ? 1 : 0) | (state.onDisplay ? 2 : 0)))
+            p.reserveCapacity(HDR + 30)
+            p.append(isV2 ? 0x05 : 0x02)
+            p.append(UInt8((state.visible ? 1 : 0) | (state.onDisplay ? 2 : 0) | (state.driven ? 4 : 0)))
             withUnsafeBytes(of: entry.seq.bigEndian) { p.append(contentsOf: $0) }
             withUnsafeBytes(of: state.x.bigEndian) { p.append(contentsOf: $0) }
             withUnsafeBytes(of: state.y.bigEndian) { p.append(contentsOf: $0) }
             withUnsafeBytes(of: state.shape.bigEndian) { p.append(contentsOf: $0) }
+            if isV2 {
+                func put<T: FixedWidthInteger>(_ v: T) { withUnsafeBytes(of: v.bigEndian) { p.append(contentsOf: $0) } }
+                put(state.moves)
+                put(state.pendX)
+                put(state.pendY)
+                put(UInt16(min(max((ack?.gain ?? 1) * 1024, 1), 65535).rounded()))  // points per PC count x1024
+                put(coordinate(bounds.origin.x))
+                put(coordinate(bounds.origin.y))
+                put(UInt16(min(max(bounds.width, 1), 65535)))
+                put(UInt16(min(max(bounds.height, 1), 65535)))
+                put(UInt16(min(max(scale * 256, 1), 65535).rounded()))  // stream pixels per point x256
+            }
             screen.link.send(p, nonblocking: true)
             entry.last = state
             entry.sentAt = now

@@ -48,6 +48,7 @@ func applyWindowsMouse(_ json: String) {
         var profile = mapped.profile
         if linear { profile.accel = min(mapped.gain, 40) }
         prefs.set(linear ? 1.0 : mapped.gain, forKey: "kvm.gain")
+        PointerAck.setScale(linear ? profile.accel ?? 1 : 1)
         Pointer.profiles[0x16C0_27DA] = profile
         NotificationCenter.default.post(name: Notification.Name("WindowsMouseProfile"), object: nil)
     }

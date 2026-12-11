@@ -36,6 +36,12 @@ Ordered roughly by value. Tick or delete items as they finish and mirror the res
 - [ ] Deck: edges, clipboard, tray, autostart, settings.
 - [ ] Retry DMA-BUF in `share.py` after a KWin/PipeWire update; Mac → Deck frame loss over Wi-Fi.
 
+## Local predicted pointer (STATUS.md 2026-12-11, worktree `wt-local-cursor`)
+- [ ] Build the Mac app (Swift not compiled yet); check the log for `cursor state v2` per display.
+- [ ] With `bench.txt`: `cursor,` rows: `lag_*` (what prediction hides) and `jump_*` (should stay a few points; large p95 = rubber-banding). Watch `corr*` settle near 1; far from 1 means the Mac's gain estimate (`PointerAck` scale) is wrong.
+- [ ] Owner test: fast flicks, slow drags, crossing between the three Mac displays, pushing into edges and corners, the PC→Mac and Mac→PC edges, the iPad jump and Universal Control (pointer must vanish from the PC monitors), typing (pointer stays visible), `local_cursor: false` in kvm.json gives the old behaviour.
+- [ ] Settings window toggle for `local_cursor` (only kvm.json for now).
+
 ## Known issues to fix
 - Display identity + network picker are deployed (STATUS.md). Left: owner arranges the displays once, checks the Network menu, then commit. PC `kvm.json` host must stay `"auto"`.
 - [x] Log a clear error when port 47812 can't be bound (names the owner if possible) instead of retrying silently. (`KVM.serve`)

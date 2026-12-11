@@ -260,42 +260,71 @@ pub fn save_machines(m: &[Machine]) {
 /// old id (client, screen off, kvm.json Machines) to the newer one. True if any went.
 pub fn merge_machines(m: &mut Vec<Machine>) -> bool {
     let renames = replaced(m);
-    if renames.is_empty() {
-        return false;
-    }
     m.retain(|x| !renames.iter().any(|(old, _)| *old == x.id));
-    let mut c = Config::load();
-    let before = c.clone();
-    for (old, new) in &renames {
-        if c.linux_client == *old {
-            c.linux_client = new.clone();
+    if !renames.is_empty() {
+        let mut c = Config::load();
+        let before = c.clone();
+        for (old, new) in &renames {
+            if c.linux_client == *old {
+                c.linux_client = new.clone();
+            }
+            for id in c.blank_screen.iter_mut().filter(|id| *id == old) {
+                *id = new.clone();
+            }
         }
-        for id in c.blank_screen.iter_mut().filter(|id| *id == old) {
-            *id = new.clone();
+        c.blank_screen.dedup();
+        if c != before {
+            let _ = c.save();
         }
-    }
-    c.blank_screen.dedup();
-    if c != before {
-        let _ = c.save();
     }
     let path = dir().join("kvm.json");
     if let Some(mut k) = std::fs::read_to_string(&path).ok().and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
         && let Some(list) = k["machines"].as_array_mut()
+        && fix_targets(list, m, &renames)
     {
-        let n = list.clone();
-        list.retain_mut(|t| match renames.iter().find(|(old, _)| t["id"] == old.as_str()) {
-            Some((_, new)) if n.iter().any(|o| o["id"] == new.as_str()) => false, // the newer one is there already
-            Some((_, new)) => {
-                t["id"] = new.as_str().into();
-                true
-            }
-            None => true,
-        });
-        if *list != n {
-            let _ = std::fs::write(&path, serde_json::to_string_pretty(&k).unwrap());
+        let _ = std::fs::write(&path, serde_json::to_string_pretty(&k).unwrap());
+    }
+    !renames.is_empty()
+}
+
+/// kvm.json `machines`: follow renamed ids, give an id-less entry (an old `deck` setting, kept by IP) the id of the
+/// machine heard at that IP, refresh names, and keep one entry per id (an empty hotkey takes the other entry's).
+/// True if the list changed.
+pub fn fix_targets(list: &mut Vec<serde_json::Value>, m: &[Machine], renames: &[(String, String)]) -> bool {
+    let before = list.clone();
+    for t in list.iter_mut() {
+        let id = t["id"].as_str().unwrap_or("").to_string();
+        let new = if let Some((_, new)) = renames.iter().find(|(old, _)| *old == id) {
+            Some(new.clone())
+        } else if id.is_empty() {
+            let addr = t["address"].as_str().unwrap_or("");
+            m.iter().filter(|x| !addr.is_empty() && x.ip == addr).max_by_key(|x| x.last_seen).map(|x| x.id.clone())
+        } else {
+            None
+        };
+        if let Some(new) = new {
+            t["id"] = new.into();
+        }
+        let id = t["id"].as_str().unwrap_or("").to_string();
+        if let Some(x) = m.iter().find(|x| !id.is_empty() && x.id == id) {
+            t["name"] = x.name.clone().into();
+            t["address"] = x.ip.clone().into();
         }
     }
-    true
+    let mut out: Vec<serde_json::Value> = Vec::new();
+    for t in list.drain(..) {
+        let id = t["id"].as_str().unwrap_or("").to_string();
+        match out.iter_mut().find(|o| !id.is_empty() && o["id"] == id.as_str()) {
+            Some(o) => {
+                if o["hotkey"].as_str().unwrap_or("").is_empty() && !t["hotkey"].as_str().unwrap_or("").is_empty() {
+                    o["hotkey"] = t["hotkey"].clone();
+                }
+            }
+            None => out.push(t),
+        }
+    }
+    *list = out;
+    *list != before
 }
 
 /// machines.json without the entries a newer id of the same machine replaced (for lists; the tray merges the file).
@@ -416,6 +445,25 @@ fn random_id() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fix_targets_folds_old_deck_and_renames() {
+        let m = |id: &str, name: &str, ip: &str, last_seen| Machine { id: id.into(), name: name.into(), ip: ip.into(), input: 1, screen: 1, last_seen };
+        let machines = vec![m("deck1", "Steam Deck", "192.168.1.110", 100), m("srv-new", "Brellias-Server", "192.168.1.104", 200)];
+        let mut list: Vec<serde_json::Value> = serde_json::from_str(
+            r#"[{"id":"","name":"Steam Deck","address":"192.168.1.110","hotkey":"Ctrl+Shift+Alt+End"},
+                {"id":"deck1","name":"bazzite","address":"192.168.1.110","hotkey":""},
+                {"id":"srv-old","name":"Brellias-Server","address":"192.168.1.104","hotkey":""}]"#,
+        )
+        .unwrap();
+        assert!(fix_targets(&mut list, &machines, &[("srv-old".into(), "srv-new".into())]));
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0]["id"], "deck1");
+        assert_eq!(list[0]["name"], "Steam Deck");
+        assert_eq!(list[0]["hotkey"], "Ctrl+Shift+Alt+End");
+        assert_eq!(list[1]["id"], "srv-new");
+        assert!(!fix_targets(&mut list, &machines, &[]));
+    }
 
     #[test]
     fn cursor_overlay_defaults_on_in_existing_configs() {

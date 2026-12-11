@@ -21,6 +21,8 @@
 //              Li id edge f              where the iPad is (learned when Universal Control takes over)
 //              t <base64>                clipboard
 //              R       restart the PC app (Mac menu "Restart ScreenBridge (Mac and PC)")
+// Every `m` line read on a connection is counted (applied or not) and the count goes back with the cursor state v2
+// (Display/Cursor.swift, docs/PROTOCOL.md), so the PC knows which of its moves the reported position includes.
 // Input that follows an "e" before the main queue handles it is kept; pointer moves are dropped while an iPad trip
 // is still probing for the edge (the probe drives the pointer itself).
 // Fractions are of the bounding box of all Mac displays.
@@ -163,6 +165,8 @@ final class KVM {
     private let pacer = MovePacer()
 
     private func read(_ c: Int32) {
+        var moves: UInt32 = 0  // `m` lines read on this connection; the PC numbers the ones it writes the same way
+        pacer.mark(0)
         var line = [UInt8]()
         var buf = [UInt8](repeating: 0, count: 65536)
         while true {
@@ -180,6 +184,7 @@ final class KVM {
                 guard let op = cmd.first else { continue }
                 switch op {
                 case "m", "b", "w", "k", "C", "r":
+                    if op == "m" { moves &+= 1 }
                     guard lock.withLock({ (_onMac || entering) && !(op == "m" && probing) }) else { continue }
                     if op == "m" {
                         let p = cmd.split(separator: " ")
@@ -188,7 +193,7 @@ final class KVM {
                             mx += x; my += y
                         }
                     } else {
-                        if mx != 0 || my != 0 { pacer.add(mx, my); mx = 0; my = 0 }
+                        if mx != 0 || my != 0 { pacer.add(mx, my, seq: moves); mx = 0; my = 0 }
                         flush()
                         HID.shared.send(cmd)  // the helper validates
                     }
@@ -196,12 +201,12 @@ final class KVM {
                     write("h")
                 default:
                     if op == "e" { lock.withLock { entering = true } }
-                    if mx != 0 || my != 0 { pacer.add(mx, my); mx = 0; my = 0 }
+                    if mx != 0 || my != 0 { pacer.add(mx, my, seq: moves); mx = 0; my = 0 }
                     flush()
                     DispatchQueue.main.async { self.handle(cmd) }
                 }
             }
-            if mx != 0 || my != 0 { pacer.add(mx, my) }
+            if mx != 0 || my != 0 { pacer.add(mx, my, seq: moves) } else { pacer.mark(moves) }
             line.removeFirst(start)
             if line.count > 11_000_100 { return }  // clipboard lines are capped well below this
         }
@@ -268,6 +273,7 @@ final class KVM {
                 warp(to: Layout.edgePoint(link.edge, f))
             }
             log("kvm: session start at \(f)")
+            updateDriven()
             onChange?()
         case "E":
             startTrip(Double(arg))
@@ -321,6 +327,7 @@ final class KVM {
         lock.withLock { probing = true }
         push = 0
         HID.shared.send("r")
+        updateDriven()
         onChange?()
         var k = -1, ticks = 0, limit = 0, step = (0, 0)
         func next() {
@@ -377,6 +384,7 @@ final class KVM {
         pacer.reset()
         HID.shared.send("r")
         log("kvm: session end: \(why)")
+        updateDriven()
         onChange?()
     }
 
@@ -402,6 +410,7 @@ final class KVM {
         let remote = st & 2 != 0
         guard remote != ucRemote else { return }
         ucRemote = remote
+        updateDriven()
         if remote { lock.withLock { probing = false } }
         // The pointer just went to the iPad: the Mac cursor is sitting on the edge it left through.
         if !remote && trip {
@@ -412,6 +421,9 @@ final class KVM {
             sendIpad()
         }
     }
+
+    /// The PC's moves drive the Mac pointer (not the iPad, no trip): the PC may predict it.
+    private func updateDriven() { PointerAck.setDriven(onMac && !trip && !ucRemote) }
 
     /// Posted as a move (not CGWarp) so the next hardware deltas aren't suppressed.
     private func warp(to p: CGPoint) {
@@ -504,9 +516,19 @@ final class MovePacer {
 
     private static func readGain() -> Double { UserDefaults.standard.object(forKey: "kvm.gain") as? Double ?? 1 }
 
-    func add(_ dx: Int, _ dy: Int) {
+    // `m` lines whose motion is queued here or already submitted, for cursor state v2.
+    private var ack: UInt32 = 0
+    private func publish() { PointerAck.publish(moves: ack, pend: (Double(x) + rx, Double(y) + ry), gain: gain) }
+
+    /// Nothing to queue, but `seq` lines have been read (moves dropped while the Mac had the input count too).
+    func mark(_ seq: UInt32) {
+        q.async { [self] in ack = seq; publish() }
+    }
+
+    func add(_ dx: Int, _ dy: Int, seq: UInt32) {
         let now = ProcessInfo.processInfo.systemUptime
         q.async { [self] in
+            defer { ack = seq; publish() }
             rx += Double(dx) * gain; ry += Double(dy) * gain
             let ix = Int(rx.rounded(.towardZero)), iy = Int(ry.rounded(.towardZero))
             rx -= Double(ix); ry -= Double(iy)
@@ -529,7 +551,7 @@ final class MovePacer {
 
     /// Drops queued motion (session end), so nothing leaks into the next session.
     func reset() {
-        q.async { [self] in x = 0; y = 0; rx = 0; ry = 0; ticks = 0 }
+        q.async { [self] in x = 0; y = 0; rx = 0; ry = 0; ticks = 0; publish() }
     }
 
     /// Sends everything queued now (before a button or key, so order is kept).
@@ -537,6 +559,7 @@ final class MovePacer {
         q.sync {
             if x != 0 || y != 0 { submit(x, y) }
             x = 0; y = 0; ticks = 0
+            publish()
         }
     }
 
@@ -549,6 +572,39 @@ final class MovePacer {
         ticks -= 1
         if dx != 0 || dy != 0 { submit(dx, dy); x -= dx; y -= dy }
         if ticks == 0 && (x != 0 || y != 0) { submit(x, y); x = 0; y = 0 }
+        publish()
+    }
+}
+
+/// What cursor state v2 reports besides the position (docs/PROTOCOL.md): `m` lines read on the current KVM
+/// connection, motion they carried that the pacer hasn't handed to the pointer yet, points per PC count, and whether
+/// the PC drives the pointer now. Written by KVM/MovePacer, read by CursorFeed; any thread.
+enum PointerAck {
+    private static let lock = NSLock()
+    private static var moves: UInt32 = 0
+    private static var pend = (0.0, 0.0)  // HID units
+    private static var gain = 1.0          // HID units per PC count (`kvm.gain`)
+    private static var hidScale = 1.0      // points per HID unit: macOS's linear scaling when it applies the PC's speed
+    private static var drivenAt: UInt64 = 0  // uptime ns from which the pointer counts as driven; 0 = not driven
+
+    static func publish(moves m: UInt32, pend p: (Double, Double), gain g: Double) {
+        lock.withLock { moves = m; pend = p; gain = g }
+    }
+
+    static func setScale(_ s: Double) { lock.withLock { hidScale = s.isFinite && s > 0 ? s : 1 } }
+
+    /// 30 ms after a session starts: the entry warp has landed by then.
+    static func setDriven(_ on: Bool) {
+        let at = on ? DispatchTime.now().uptimeNanoseconds + 30_000_000 : 0
+        lock.withLock { if !on || drivenAt == 0 { drivenAt = at } }
+    }
+
+    /// Pending motion in points, points per PC count, driven.
+    static func snapshot() -> (moves: UInt32, pend: (Double, Double), gain: Double, driven: Bool) {
+        let now = DispatchTime.now().uptimeNanoseconds
+        return lock.withLock {
+            (moves, (pend.0 * hidScale, pend.1 * hidScale), gain * hidScale, drivenAt != 0 && now >= drivenAt)
+        }
     }
 }
 

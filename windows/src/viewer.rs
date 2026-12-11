@@ -5,6 +5,7 @@
 
 use crate::cursor::{self, CursorImage, CursorState, CursorStore};
 use crate::loss;
+use crate::pointer;
 use crate::probe::{self, Probe};
 use crate::video;
 use std::cell::{Cell, RefCell};
@@ -374,6 +375,9 @@ struct CursorView {
     shape: u16,
     last_heard: Option<Instant>,
     image: Option<(u16, Arc<CursorImage>)>,
+    /// Local prediction (src/pointer.rs): None = use the Mac's position; Some(None) = the pointer is on another
+    /// display; Some(Some(p)) = draw it at p.
+    pred: Option<Option<(i16, i16)>>,
 }
 
 impl CursorView {
@@ -390,6 +394,12 @@ impl CursorView {
         changed
     }
 
+    fn set_prediction(&mut self, pred: Option<Option<(i16, i16)>>) -> bool {
+        let changed = self.pred != pred;
+        self.pred = pred;
+        changed
+    }
+
     fn resolve(&mut self, store: &CursorStore) -> bool {
         if self.last_heard.is_some() && let Some(image) = store.get(self.shape) {
             if self.image.as_ref().is_none_or(|(id, old)| *id != self.shape || !Arc::ptr_eq(old, &image)) {
@@ -401,10 +411,15 @@ impl CursorView {
     }
 
     fn drawing(&self, overlay: bool, now: Instant) -> Option<video::Cursor<'_>> {
-        if !overlay || !self.visible || !self.on_display || self.last_heard.is_none_or(|t| now.duration_since(t) >= Duration::from_secs(1)) {
+        if !overlay || !self.visible || self.last_heard.is_none_or(|t| now.duration_since(t) >= Duration::from_secs(1)) {
             return None;
         }
-        self.image.as_ref().map(|(shape, image)| video::Cursor { image, shape: *shape, x: self.x, y: self.y })
+        let (x, y) = match self.pred {
+            Some(p) => p?,
+            None if self.on_display => (self.x, self.y),
+            None => return None,
+        };
+        self.image.as_ref().map(|(shape, image)| video::Cursor { image, shape: *shape, x, y })
     }
 }
 
@@ -450,6 +465,10 @@ fn receive(sock: UdpSocket, hwnd: isize, title: String, size: Arc<AtomicU64>, cm
     let mut cursor_dirty = false;
     let mut cursor_drawn = false;
     let mut last_present = Instant::now() - Duration::from_millis(3);
+    // This display's place among the Mac's (cursor state v2): where the predicted pointer lands on it.
+    let mut geom: Option<pointer::Geom> = None;
+    let port = sock.local_addr().map(|a| a.port()).unwrap_or(0);
+    crate::kvm::wake_on_move(port, true);
 
     sock.set_read_timeout(Some(Duration::from_millis(10))).unwrap();
     // Keyframe bursts are hundreds of packets back to back; the default 64 KB buffer drops them.
@@ -471,7 +490,9 @@ fn receive(sock: UdpSocket, hwnd: isize, title: String, size: Arc<AtomicU64>, cm
     let mut user_key = false; // the user asked for a refresh: a keyframe, never an LTR refresh
     let mut ltr = loss::Ltr::default();
     // Tell the Mac we take FEC parity and LTR refresh (docs/PROTOCOL.md "Loss recovery"); older Macs ignore it.
-    settings.insert(b'X', loss::CAPABILITIES.as_bytes().to_vec());
+    // Bit 2: cursor state v2 for the local predicted pointer (kvm.json `local_cursor`).
+    let capabilities = || if crate::kvm::local_cursor() { pointer::CAPABILITIES } else { loss::CAPABILITIES };
+    settings.insert(b'X', capabilities().as_bytes().to_vec());
     let mut probe = Probe::new();
     probe.set_bench(crate::config::dir().join("bench.txt").exists());
     let (mut frames, mut bytes, mut dec_time, mut stat_t) = (0u32, 0usize, Duration::ZERO, Instant::now());
@@ -537,6 +558,14 @@ fn receive(sock: UdpSocket, hwnd: isize, title: String, size: Arc<AtomicU64>, cm
                             0x02 => {
                                 if let Some(state) = cursor::parse_state(&buf[HDR..n]) {
                                     cursor_dirty |= cursor.update(state, Instant::now());
+                                }
+                            }
+                            pointer::KIND => {
+                                if let Some(s) = pointer::parse_v2(&buf[HDR..n]) {
+                                    geom = Some(s.geom);
+                                    let state = CursorState { seq: s.seq, visible: s.visible, on_display: s.on_display, x: s.x, y: s.y, shape: s.shape };
+                                    cursor_dirty |= cursor.update(state, Instant::now());
+                                    crate::kvm::cursor_report(&s);
                                 }
                             }
                             0x03 => {
@@ -712,6 +741,10 @@ fn receive(sock: UdpSocket, hwnd: isize, title: String, size: Arc<AtomicU64>, cm
             lost += 1;
             probe.stall();
         }
+        // While this PC drives the Mac: the pointer where our own moves put it, on whichever display that is.
+        let pred = geom.filter(|_| cursor_overlay).and_then(|g| crate::kvm::predicted().map(|p| g.contains(p).then(|| g.pixels(p))));
+        let predicting = pred.is_some();
+        cursor_dirty |= cursor.set_prediction(pred);
         cursor_dirty |= cursor.resolve(&cursors);
         cursor_dirty |= cursor.drawing(cursor_overlay, Instant::now()).is_some() != cursor_drawn;
         if !cursor_overlay {
@@ -761,6 +794,8 @@ fn receive(sock: UdpSocket, hwnd: isize, title: String, size: Arc<AtomicU64>, cm
         }
         let timeout = if cursor_dirty && last.is_some() {
             Duration::from_millis(3).saturating_sub(last_present.elapsed()).max(Duration::from_millis(1))
+        } else if predicting {
+            Duration::from_millis(4) // moves wake us; this only plays out the blend after one
         } else {
             Duration::from_millis(10)
         };
@@ -810,6 +845,10 @@ fn receive(sock: UdpSocket, hwnd: isize, title: String, size: Arc<AtomicU64>, cm
             if std::env::var_os("SB_VERBOSE").is_some() {
                 println!("{title}: {status}");
             }
+            if settings.get(&b'X').map(Vec::as_slice) != Some(capabilities().as_bytes()) {
+                settings.insert(b'X', capabilities().as_bytes().to_vec()); // kvm.json `local_cursor` changed
+                settings_sent = None;
+            }
             // Benchmark: with a bench.txt in the settings folder, keep every statistics line plus a `video,` row
             // (probe::Probe::HEADER names its columns; the header is written when the file is new).
             let bench = crate::config::dir().join("bench.txt").exists();
@@ -836,6 +875,7 @@ fn receive(sock: UdpSocket, hwnd: isize, title: String, size: Arc<AtomicU64>, cm
             (frames, bytes, dec_time, present_time, lost, repaired, refreshes, stat_t) = (0, 0, Duration::ZERO, Duration::ZERO, 0, 0, 0, Instant::now());
         }
     }
+    crate::kvm::wake_on_move(port, false);
 }
 
 /// The Linux side of `open_tcp`: says who we are and our screen size, then reads NAL units behind a 4-byte length
