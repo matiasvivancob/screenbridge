@@ -61,6 +61,14 @@ pub enum Msg {
     Close(usize),
 }
 
+/// The Mac's experimental settings as back-channel messages (config.json `experimental`), set by the session and sent
+/// with the other settings.
+static EXPERIMENTAL: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+pub fn set_experimental(map: &BTreeMap<String, serde_json::Value>) {
+    *EXPERIMENTAL.lock().unwrap() = crate::config::experimental_messages(map);
+}
+
 static MAIN: OnceLock<mpsc::Sender<Msg>> = OnceLock::new();
 static MONITORS: Mutex<Vec<(SDL_DisplayID, Monitor)>> = Mutex::new(Vec::new());
 
@@ -741,6 +749,9 @@ fn receive(sock: UdpSocket, shared: Arc<Shared>, title: String, cmds: mpsc::Rece
             if settings_sent.is_none_or(|t| t.elapsed() > Duration::from_secs(2)) {
                 for s in settings.values() {
                     let _ = sock.send_to(s, p);
+                }
+                for e in EXPERIMENTAL.lock().unwrap().iter() {
+                    let _ = sock.send_to(e.as_bytes(), p);
                 }
                 settings_sent = Some(Instant::now());
             }

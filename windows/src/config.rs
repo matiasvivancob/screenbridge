@@ -1,6 +1,7 @@
 //! Settings shared by the tray app and the settings window, stored as JSON in %APPDATA%\ScreenBridge.
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 #[cfg(windows)]
 use windows::Win32::Foundation::{LPARAM, RECT};
@@ -44,6 +45,8 @@ pub struct Config {
     pub cursor_overlay: bool,
     /// Which GitHub releases this machine installs by itself (update.rs).
     pub update_channel: Channel,
+    /// Experimental switches (settings window, Experimental page): key -> value; absent = default. See `EXPERIMENTS`.
+    pub experimental: BTreeMap<String, serde_json::Value>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -146,6 +149,7 @@ impl Default for Config {
             low_latency_rc: false, // ~7 ms vs 9.5 ms Mac encode (STATUS 2026-11-15)
             cursor_overlay: true,
             update_channel: Channel::Stable,
+            experimental: BTreeMap::new(),
         }
     }
 }
@@ -214,6 +218,60 @@ impl Config {
         std::fs::write(&tmp, serde_json::to_string_pretty(self).unwrap())?;
         std::fs::rename(tmp, dir().join("config.json")) // atomic, so a crash never leaves half a file
     }
+}
+
+/// One experimental switch: off (at its default) unless the user changes it on the Experimental page. Every one here
+/// is a Mac setting: viewers send it as `E<key>=<value>` on the video back channel (docs/PROTOCOL.md "Experimental").
+/// New ideas get a key here, at a default that keeps today's behaviour.
+pub struct Experiment {
+    pub key: &'static str,
+    pub title: &'static str,
+    pub help: &'static str,
+    /// None: no fixed default (the Mac follows another setting).
+    pub default: Option<i64>,
+    pub min: i64,
+    pub max: i64,
+    /// Named choices; empty = a number with `unit`.
+    pub choices: &'static [(i64, &'static str)],
+    pub unit: &'static str,
+}
+
+const ON_OFF: &[(i64, &str)] = &[(0, "Off"), (1, "On")];
+
+pub const EXPERIMENTS: [Experiment; 9] = [
+    Experiment { key: "enc.ltr", title: "Long-term reference recovery", help: "After a lost packet the Mac sends a small repair picture instead of a whole new one. Turns on Apple's low-latency encoder (a bit slower). Changing it restarts the Mac's encoder.", default: Some(0), min: 0, max: 1, choices: ON_OFF, unit: "" },
+    Experiment { key: "enc.sendq", title: "Encoder send queue", help: "The Mac's encoder hands each picture to a separate sender and goes straight on to the next one. Changing it restarts the Mac's encoder.", default: Some(1), min: 0, max: 1, choices: ON_OFF, unit: "" },
+    Experiment { key: "enc.color", title: "Matched colour tags", help: "The Mac captures in the colours this PC expects, so its encoder has nothing to convert. Changing it restarts the Mac's capture colours and encoder.", default: Some(1), min: 0, max: 1, choices: ON_OFF, unit: "" },
+    Experiment { key: "enc.refine", title: "Still-picture refinement passes", help: "After motion stops, the Mac re-sends the still picture this many times to sharpen it.", default: Some(1), min: 0, max: 2, choices: &[(0, "Off"), (1, "1 pass"), (2, "2 passes")], unit: "" },
+    Experiment { key: "enc.refine.yield", title: "Refinement yields to busy displays", help: "A sharpening pass waits (up to 1 s) while another display is showing motion.", default: Some(1), min: 0, max: 1, choices: ON_OFF, unit: "" },
+    Experiment { key: "cap.away", title: "Side-screen slowdown delay", help: "How long the pointer must be away from a display before it drops to the side-screen frame rate.", default: Some(500), min: 0, max: 60000, choices: &[], unit: " ms" },
+    Experiment { key: "cap.inactive", title: "Side-screen frame rate", help: "Frame rate of a display the pointer has left (0 = never slow down).", default: Some(30), min: 0, max: 120, choices: &[], unit: " fps" },
+    Experiment { key: "net.fec", title: "FEC parity", help: "One repair packet per this many video packets, so a single lost packet is rebuilt here (0 = none; lower = more repair data).", default: Some(20), min: 0, max: 1000, choices: &[], unit: " packets" },
+    Experiment { key: "enc.llrc", title: "Low-latency rate control", help: "Forces Apple's low-latency rate control on or off, whatever the Displays page says. Changing it restarts the Mac's encoder.", default: None, min: 0, max: 1, choices: ON_OFF, unit: "" },
+];
+
+impl Experiment {
+    /// The user's value from the `experimental` map, if set and valid (a number or bool in range).
+    pub fn get(&self, map: &BTreeMap<String, serde_json::Value>) -> Option<i64> {
+        let v = map.get(self.key)?;
+        let n = v.as_i64().or_else(|| v.as_bool().map(i64::from))?;
+        (self.min..=self.max).contains(&n).then_some(n)
+    }
+
+    /// Stores `v`; the default (or None) removes the key. On/off switches are stored as true/false.
+    pub fn set(&self, map: &mut BTreeMap<String, serde_json::Value>, v: Option<i64>) {
+        match v.filter(|v| Some(*v) != self.default) {
+            Some(v) if self.choices == ON_OFF => map.insert(self.key.into(), (v != 0).into()),
+            Some(v) => map.insert(self.key.into(), v.clamp(self.min, self.max).into()),
+            None => map.remove(self.key),
+        };
+    }
+}
+
+/// Back-channel messages for the Mac: `E<key>=<value>` for each switch the user set, `E<key>=` for the rest (the Mac
+/// drops any override it holds and uses its own pref or default). Unknown keys and bad values in the map are left out.
+pub fn experimental_messages(map: &BTreeMap<String, serde_json::Value>) -> Vec<String> {
+    EXPERIMENTS.iter().map(|e| format!("E{}={}", e.key, e.get(map).map_or(String::new(), |v| v.to_string()))).collect()
 }
 
 /// Macs heard on the network, written by the tray app and read by the settings window.
@@ -486,6 +544,33 @@ mod tests {
         assert_eq!(list[0]["hotkey"], "Ctrl+Shift+Alt+End");
         assert_eq!(list[1]["id"], "srv-new");
         assert!(!fix_targets(&mut list, &machines, &[]));
+    }
+
+    #[test]
+    fn experimental_map() {
+        let old: Config = serde_json::from_str("{}").unwrap();
+        assert!(old.experimental.is_empty());
+        let msgs = experimental_messages(&old.experimental);
+        assert_eq!(msgs.len(), EXPERIMENTS.len());
+        assert!(msgs.iter().all(|m| m.ends_with('=') && m.len() < 64));
+        let c: Config = serde_json::from_str(r#"{"experimental":{"enc.ltr":true,"enc.refine":2,"cap.away":99999,"net.fec":"x","bogus":1}}"#).unwrap();
+        let msgs = experimental_messages(&c.experimental);
+        assert!(msgs.contains(&"Eenc.ltr=1".to_string()));
+        assert!(msgs.contains(&"Eenc.refine=2".to_string()));
+        assert!(msgs.contains(&"Ecap.away=".to_string())); // out of range
+        assert!(msgs.contains(&"Enet.fec=".to_string())); // not a number
+        assert!(!msgs.iter().any(|m| m.contains("bogus")));
+        let mut map = BTreeMap::new();
+        let ltr = &EXPERIMENTS[0];
+        ltr.set(&mut map, Some(1));
+        assert_eq!(map["enc.ltr"], serde_json::Value::Bool(true));
+        ltr.set(&mut map, Some(0)); // back to the default: removed
+        assert!(map.is_empty());
+        let llrc = EXPERIMENTS.iter().find(|e| e.key == "enc.llrc").unwrap();
+        llrc.set(&mut map, Some(0)); // no fixed default: "off" is kept
+        assert_eq!(llrc.get(&map), Some(0));
+        llrc.set(&mut map, None);
+        assert!(map.is_empty());
     }
 
     #[test]

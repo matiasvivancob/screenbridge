@@ -180,7 +180,15 @@ fn online(last_seen: u64) -> bool {
     config::unix_now().saturating_sub(last_seen) <= 10
 }
 
-const TABS: [(Tab, &str); 6] = [(Tab::Home, "Home"), (Tab::Displays, "Displays"), (Tab::Layout, "Layout"), (Tab::Keys, "Keyboard"), (Tab::Clipboard, "Clipboard"), (Tab::Machines, "Machines")];
+const TABS: [(Tab, &str); 7] = [
+    (Tab::Home, "Home"),
+    (Tab::Displays, "Displays"),
+    (Tab::Layout, "Layout"),
+    (Tab::Keys, "Keyboard"),
+    (Tab::Clipboard, "Clipboard"),
+    (Tab::Machines, "Machines"),
+    (Tab::Experimental, "Experimental"),
+];
 
 #[derive(PartialEq, Clone, Copy)]
 enum Tab {
@@ -190,6 +198,7 @@ enum Tab {
     Keys,
     Clipboard,
     Machines,
+    Experimental,
 }
 
 impl Settings {
@@ -332,7 +341,9 @@ impl eframe::App for Settings {
                 if let Some(error) = &self.error {
                     ui.colored_label(egui::Color32::RED, error);
                 }
-                if self.saved_notice {
+                if self.saved_notice && self.tab == Tab::Experimental {
+                    ui.label("Saved. While sharing, the Mac picks these up within a few seconds.");
+                } else if self.saved_notice {
                     ui.label("Saved. Changes apply the next time you start sharing.");
                 }
                 if self.confirm_close {
@@ -346,6 +357,10 @@ impl eframe::App for Settings {
             ui.add_space(10.0);
             if self.tab == Tab::Home {
                 self.home(ui);
+                return;
+            }
+            if self.tab == Tab::Experimental {
+                self.experimental_tab(ui);
                 return;
             }
             if self.tab != Tab::Displays {
@@ -798,6 +813,71 @@ impl Settings {
                 ui.label("Text, images (PNG) and files up to 8 MB.");
             }),
         }
+    }
+
+    /// Switches for ideas being tested (config.json `experimental`, plus kvm.json `local_cursor`). At their defaults
+    /// nothing changes; "Default" on a Mac setting leaves it to the Mac's own pref.
+    fn experimental_tab(&mut self, ui: &mut egui::Ui) {
+        ui.label("Ideas being tested. Each one stays at its default, today's behaviour, until you change it here. Mac settings reach the Mac within a few seconds while sharing; at Default the Mac uses its own setting.");
+        ui.add_space(6.0);
+        let mark = |ui: &mut egui::Ui, changed: Option<String>| match changed {
+            Some(default) => ui.colored_label(ACCENT, "Changed").on_hover_text(format!("Default: {default}")),
+            None => ui.weak("Default"),
+        };
+        let about = |ui: &mut egui::Ui, title: &str, help: &str| {
+            ui.vertical(|ui| {
+                ui.set_max_width(420.0);
+                ui.strong(title);
+                ui.label(egui::RichText::new(help).small().weak());
+            });
+        };
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            card(ui, "", |ui| {
+                egui::Grid::new("experimental").num_columns(3).striped(true).spacing([16.0, 10.0]).show(ui, |ui| {
+                    // PC only; stays in kvm.json (on by default since 2026-12-11).
+                    about(ui, "Local predicted pointer", "While you control the Mac, this PC draws the Mac pointer where your moves will put it, before the Mac confirms.");
+                    let on = self.kvm.local_cursor;
+                    ui.checkbox(&mut self.kvm.local_cursor, if on { "On" } else { "Off" });
+                    mark(ui, (!self.kvm.local_cursor).then(|| "On".to_string()));
+                    ui.end_row();
+                    for e in &config::EXPERIMENTS {
+                        about(ui, e.title, e.help);
+                        let cur = e.get(&self.config.experimental);
+                        let name = |v: Option<i64>| match v {
+                            Some(v) if e.choices.is_empty() => format!("{v}{}", e.unit),
+                            Some(v) => e.choices.iter().find(|c| c.0 == v).map_or(v.to_string(), |c| c.1.to_string()),
+                            None => "as on the Displays page".to_string(),
+                        };
+                        if e.choices.is_empty() {
+                            let mut v = cur.or(e.default).unwrap_or(e.min);
+                            if ui.add(egui::DragValue::new(&mut v).range(e.min..=e.max).suffix(e.unit)).changed() {
+                                e.set(&mut self.config.experimental, Some(v));
+                            }
+                        } else {
+                            let mut pick = cur.or(e.default);
+                            egui::ComboBox::from_id_salt(e.key).selected_text(name(pick)).show_ui(ui, |ui| {
+                                if e.default.is_none() {
+                                    ui.selectable_value(&mut pick, None, name(None));
+                                }
+                                for &(v, label) in e.choices {
+                                    ui.selectable_value(&mut pick, Some(v), label);
+                                }
+                            });
+                            if pick != cur.or(e.default) {
+                                e.set(&mut self.config.experimental, pick);
+                            }
+                        }
+                        mark(ui, cur.is_some().then(|| name(e.default)));
+                        ui.end_row();
+                    }
+                });
+            });
+            ui.add_space(12.0);
+            if ui.button("Reset all to defaults").clicked() {
+                self.config.experimental.clear();
+                self.kvm.local_cursor = true;
+            }
+        });
     }
 
     /// Linux machines heard on the network, and which of them the keyboard and mouse can switch to.

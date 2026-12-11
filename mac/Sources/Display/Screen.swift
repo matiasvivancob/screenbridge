@@ -430,24 +430,27 @@ final class Screen: NSObject, SCStreamOutput, SCStreamDelegate {
     var lastForced: UInt64 = 0
     var pts: CMTimeValue = 0
     // Pointer-based frame-rate cap and post-motion refinement (tick(), every 100 ms on q):
+    // These four are read on every tick, so a value from the PC (Exp) applies within 100 ms.
     /// Pref `cap.inactive`: fps for a display the pointer has left (0 = never cap). Only the capture rate changes.
-    private let inactiveFps = UserDefaults.standard.object(forKey: "cap.inactive") as? Int ?? 30
+    private var inactiveFps: Int { Exp.int("cap.inactive", default: 30) }
     /// Pref `cap.away` (ms, default 500; was a fixed 3000): how long the pointer must be away before `cap.inactive` applies.
-    private let awayNs = UInt64(max(0, UserDefaults.standard.object(forKey: "cap.away") as? Int ?? 500)) * 1_000_000
+    private var awayNs: UInt64 { UInt64(Exp.int("cap.away", default: 500)) * 1_000_000 }
     /// Pref `enc.refine`: how many times the still picture is re-encoded after motion stops, so the encoder can sharpen
     /// it (default 1, was 2; 0 = off; an old bool true reads as 1).
-    private let refineCount = max(0, min(4, UserDefaults.standard.object(forKey: "enc.refine") as? Int ?? 1))
+    private var refineCount: Int { Exp.int("enc.refine", default: 1) }
     /// Pref `enc.refine.yield` (default true): a refinement waits (up to 1 s) while another display is encoding motion.
-    private let refineYield = UserDefaults.standard.object(forKey: "enc.refine.yield") as? Bool ?? true
+    private var refineYield: Bool { Exp.bool("enc.refine.yield", default: true) }
     private var refineWaits = 0 // on q: ticks the pending refinement has waited for other displays
     /// Pref `enc.sendq` (default true): the encoder's output callback only hands the frame to `sendQ` and returns, so
     /// packetizing, FEC, the pacer and the sockets never hold up this session's (or another's) next encoded frame.
-    static let sendQPref = UserDefaults.standard.object(forKey: "enc.sendq") as? Bool ?? true
+    /// On q; a change from the PC rebuilds the encoder (applyExperimental).
+    private var sendQOn = Exp.bool("enc.sendq", default: true)
     /// Serial per display: frames leave in encode order. Only used when `enc.sendq` is on.
     let sendQ: DispatchQueue
     /// Pref `enc.color` (default true): capture in sRGB with the BT.709 matrix (what the PC viewer assumes) and tag the
-    /// encoder with the colour of capture's buffers, so VideoToolbox has nothing to convert.
-    static let colorPref = UserDefaults.standard.object(forKey: "enc.color") as? Bool ?? true
+    /// encoder with the colour of capture's buffers, so VideoToolbox has nothing to convert. On q, as `sendQOn`.
+    private var colorOn = Exp.bool("enc.color", default: true)
+    private var expGen = Exp.generation // on q: the Exp change last applied
     private var colorTags: [CFString: String] = [:] // on q: session colour keys -> capture's buffer values
     private var colorCheckIn = 0 // on q: frames until capture's colour tags are looked at again
     private var ticker: DispatchSourceTimer?
@@ -459,9 +462,10 @@ final class Screen: NSObject, SCStreamOutput, SCStreamDelegate {
     let stats = LatencyStats()
     /// Pref `enc.ltr` (default off): long-term references, so a lost packet costs a small refresh frame instead of a
     /// keyframe (docs/PROTOCOL.md "Loss recovery"). Needs Apple's low-latency encoder, which it turns on.
-    static let ltrPref = UserDefaults.standard.object(forKey: "enc.ltr") as? Bool ?? false
+    /// Read at each `X` (every 2 s), so a value from the PC applies then.
+    static var ltrPref: Bool { Exp.bool("enc.ltr", default: false) }
     /// Pref `net.fec`: one parity packet per this many chunks (0 = no FEC), for viewers that announce `X` bit 0.
-    static let fecPref = max(0, min(1000, UserDefaults.standard.object(forKey: "net.fec") as? Int ?? 20))
+    static var fecPref: Int { Exp.int("net.fec", default: 20) }
     // Guarded by lossLock (back-channel reader, encoder output thread, q):
     private let lossLock = NSLock()
     private var fecPerGroup = 0 // 0 = the viewer did not ask for parity
@@ -538,7 +542,7 @@ final class Screen: NSObject, SCStreamOutput, SCStreamDelegate {
     @discardableResult
     func makeSession() -> Bool {
         // Pref `enc.llrc` (bool) overrides the viewer's "L" message. Off = ~7 ms encode instead of ~9.5 ms (measured 2026-11-15).
-        if let o = UserDefaults.standard.object(forKey: "enc.llrc") as? Bool { enc.lowLatencyRC = o }
+        if let o = Exp.optionalBool("enc.llrc") { enc.lowLatencyRC = o }
         // Pref `enc.speed` (bool, default true) overrides the viewer's "S". Measured 2026-12-10 (tools/vtbench, M1 Pro):
         // speed priority cuts HEVC encode p50 ~3.5 ms and p95 4-10 ms for ~50% more bytes; it is refused with LLRC on.
         enc.speed = UserDefaults.standard.object(forKey: "enc.speed") as? Bool ?? true
@@ -627,12 +631,14 @@ final class Screen: NSObject, SCStreamOutput, SCStreamDelegate {
     /// Control messages from the viewer: "K", "B<mbps>", "C264"/"C265"/"CAV1"/"CVP9", "F60"/"F120", "S0"/"S1", "L0"/"L1", "P0"/"P1".
     /// Loss recovery (docs/PROTOCOL.md): "X<bits>" what the viewer supports, "A<id>" it decoded LTR frame id,
     /// "R<id>" it lost something and holds acknowledged references (answered with an LTR refresh, else a keyframe).
+    /// "E<key>=<value>": an experimental setting from the PC (Exp).
     func handle(_ m: String) {
         if m == "K" {
             stats.requested(key: true)
             return requestKey()
         }
         if m.first == "T" { return probeReply(m) }
+        if m.first == "E" { return Exp.receive(m) } // experimental settings from the PC; displays notice in tick()
         if m.first == "A" {
             if let id = UInt32(m.dropFirst()) { lossLock.withLock { if let t = ltrTokens.removeValue(forKey: id) { ltrAcked.append(t) } } }
             return
@@ -656,7 +662,7 @@ final class Screen: NSObject, SCStreamOutput, SCStreamDelegate {
             case "F": if let v, v == 60 || v == 120 { e.fps = v }
             case "S": e.speed = UserDefaults.standard.object(forKey: "enc.speed") as? Bool ?? true
             // Pref `enc.llrc` wins over the viewer (which repeats "L" every 2 s), as in makeSession().
-            case "L": e.lowLatencyRC = UserDefaults.standard.object(forKey: "enc.llrc") as? Bool ?? (m == "L1")
+            case "L": e.lowLatencyRC = Exp.optionalBool("enc.llrc") ?? (m == "L1")
             case "X":
                 guard let v else { return }
                 let fec = v & 1 != 0 && Self.fecPref > 0 && FECEncoder.selfTestPassed ? Self.fecPref : 0
@@ -755,6 +761,11 @@ final class Screen: NSObject, SCStreamOutput, SCStreamDelegate {
     ///    during motion are coarse, and a static screen otherwise never gets another frame to sharpen it.
     private func tick() {
         let now = DispatchTime.now().uptimeNanoseconds
+        let g = Exp.generation
+        if g != expGen {
+            expGen = g
+            applyExperimental()
+        }
         if inactiveFps > 0 && inactiveFps < enc.fps {
             let here = CGEvent(source: nil).map { CGDisplayBounds(display.displayID).contains($0.location) } ?? true
             if here { awaySince = 0 } else if awaySince == 0 { awaySince = now }
@@ -778,6 +789,43 @@ final class Screen: NSObject, SCStreamOutput, SCStreamDelegate {
                 refinesLeft -= 1
                 if !hidden, let pb = last { encode(pb, captured: nowUs(), refine: true) }
             }
+        }
+    }
+
+    /// On q: the PC changed an experimental setting (Exp). Those read once per encoder or capture take effect here;
+    /// the rest are read live (tick, `X`, `L`).
+    private func applyExperimental() {
+        var rebuild = false
+        let wasQueued = sendQOn
+        let sq = Exp.bool("enc.sendq", default: true)
+        if sq != sendQOn {
+            sendQOn = sq
+            rebuild = true
+        }
+        let co = Exp.bool("enc.color", default: true)
+        if co != colorOn {
+            colorOn = co
+            if co {
+                cfg.colorSpaceName = CGColorSpace.sRGB
+                cfg.colorMatrix = CGDisplayStream.yCbCrMatrix_ITU_R_709_2
+            } else {
+                let plain = SCStreamConfiguration() // capture's own defaults
+                cfg.colorSpaceName = plain.colorSpaceName
+                cfg.colorMatrix = plain.colorMatrix
+            }
+            stream?.updateConfiguration(cfg) { err in if let err { log("display \(self.index + 1): colour change: \(err)") } }
+            colorTags = [:] // learnt again from the next frame (on), or none (off)
+            colorCheckIn = 0
+            rebuild = true
+        }
+        if inactive { applyFrameInterval() } // `cap.inactive` may have changed
+        guard rebuild, !enc.codec.isSoftware else { return }
+        if makeSession() {
+            if wasQueued && !sendQOn { sendQ.sync {} } // frames already queued leave before the next ones go out directly
+            if !hidden, let pb = last { encode(pb, captured: nowUs()) }
+        } else {
+            encoderReady = false
+            DispatchQueue.main.async { self.onError?("The Mac's video encoder couldn't restart with the PC's experimental settings.") }
         }
     }
 
@@ -816,7 +864,7 @@ final class Screen: NSObject, SCStreamOutput, SCStreamDelegate {
                 cfg.height = self.h
                 cfg.minimumFrameInterval = self.frameInterval
                 cfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
-                if Self.colorPref {
+                if self.colorOn {
                     // What the PC viewer assumes (BT.709 matrix, video range, sRGB-like gamma, 709 primaries). Unset,
                     // capture uses the virtual display's own colour space, which the encoder may then convert.
                     cfg.colorSpaceName = CGColorSpace.sRGB
@@ -908,7 +956,7 @@ final class Screen: NSObject, SCStreamOutput, SCStreamDelegate {
         lastCapture = DispatchTime.now().uptimeNanoseconds
         EngineBusy.mark(index, lastCapture)
         refinesLeft = 0
-        if Self.colorPref && !enc.codec.isSoftware { matchColor(pb) }
+        if colorOn && !enc.codec.isSoftware { matchColor(pb) }
         encode(pb, captured: captured)
     }
 
@@ -976,6 +1024,7 @@ final class Screen: NSObject, SCStreamOutput, SCStreamDelegate {
         }
         let props: CFDictionary? = opts.isEmpty ? nil : opts as CFDictionary
         let codec = enc.codec // frames still in flight after a codec switch keep their own label
+        let viaQueue = sendQOn
         // Evenly spaced timestamps, not capture times: measured on M1 Pro, wall-clock PTS makes the
         // low-latency encoder hold most frames ~12 ms (median 11.6 ms vs 1.7 ms).
         pts += 1
@@ -985,7 +1034,7 @@ final class Screen: NSObject, SCStreamOutput, SCStreamDelegate {
         ) { [weak self] status, _, sb in
             let encoded = nowUs() // the probe's t_encoded stays the callback's entry, whichever thread sends
             guard status == noErr, let sb, let self else { return }
-            if Self.sendQPref {
+            if viaQueue {
                 // Return to VideoToolbox at once; the retained sample buffer is copied out on sendQ.
                 self.sendQ.async { self.shipVT(sb, codec: codec, captured: captured, encoded: encoded, refine: refine, refresh: refresh) }
             } else {

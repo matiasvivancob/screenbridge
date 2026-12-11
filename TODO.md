@@ -36,6 +36,11 @@ Ordered roughly by value. Tick or delete items as they finish and mirror the res
 - [ ] Deck: edges, clipboard, tray, autostart, settings.
 - [ ] Retry DMA-BUF in `share.py` after a KWin/PipeWire update; Mac → Deck frame loss over Wi-Fi.
 
+## Experimental page (STATUS.md 2026-12-11, worktree `wt-exp`)
+- [ ] Build the Mac app (Swift not compiled: `Experimental.swift`, `Screen.swift` `applyExperimental`). Flip one switch on the PC, Save, and check the Mac log for `experimental: key=value (from PC)` and, for send queue/colour, an encoder restart line.
+- [ ] Check that turning Matched colour tags off live (SCStream `updateConfiguration` with the default colour space) works, or make it "applies at next share".
+- [ ] From now on: each new idea or test gets a key in `config::EXPERIMENTS` (+ `Exp.ranges` for Mac keys), off by default. Move the A/B items below to this page instead of `defaults write`.
+
 ## Mac encode latency (STATUS.md 2026-12-11, worktree `wt-encode`)
 - [ ] Build the Mac app (Swift not compiled). Check the log for `capture 420v …, IOSurface yes, colour …` per display, any `rejected`/`refused a colour tag`, and `mode … at 120 Hz` on a 120 fps display.
 - [ ] A/B one pref at a time, ~2 min of the same use each, compare `enc` and `send` p50/p95 in `latency display N`: `defaults write com.matiasvivancob.screenbridge enc.sendq -bool false`; `enc.color -bool false`; `enc.refine -int 2` / `0`; `enc.refine.yield -bool false`; `cap.away -int 3000`. Relaunch after each.
@@ -47,7 +52,7 @@ Ordered roughly by value. Tick or delete items as they finish and mirror the res
 - [ ] Build the Mac app (Swift not compiled yet); check the log for `cursor state v2` per display.
 - [ ] With `bench.txt`: `cursor,` rows: `lag_*` (what prediction hides) and `jump_*` (should stay a few points; large p95 = rubber-banding). Watch `corr*` settle near 1; far from 1 means the Mac's gain estimate (`PointerAck` scale) is wrong.
 - [ ] Owner test: fast flicks, slow drags, crossing between the three Mac displays, pushing into edges and corners, the PC→Mac and Mac→PC edges, the iPad jump and Universal Control (pointer must vanish from the PC monitors), typing (pointer stays visible), `local_cursor: false` in kvm.json gives the old behaviour.
-- [ ] Settings window toggle for `local_cursor` (only kvm.json for now).
+- [x] Settings window toggle for `local_cursor`: Experimental page (2026-12-11, `wt-exp`).
 
 ## Known issues to fix
 - Display identity + network picker are deployed (STATUS.md). Left: owner arranges the displays once, checks the Network menu, then commit. PC `kvm.json` host must stay `"auto"`.

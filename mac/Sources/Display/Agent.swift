@@ -192,6 +192,7 @@ final class Agent {
         if session === s {
             session = nil
             ipLock.withLock { _pcIP = nil }
+            Exp.clear() // the PC's experimental values last for its link only
             updateCursorWatcher()
             updateAwake()
             onStatus?(reason, false)

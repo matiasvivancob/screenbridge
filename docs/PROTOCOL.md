@@ -97,6 +97,7 @@ because UDP has no acknowledgement):
 | `L0` / `L1` | Apple low-latency rate control (the Mac pref `enc.llrc`, when set, wins) |
 | `P0` / `P1` | cursor overlay off/on (below) |
 | `V0` / `V1` | viewer minimized / restored: the Mac drops capture to 1 fps and stops encoding that display; on `V1` it sends a keyframe |
+| `E<key>=<value>` / `E<key>=` | experimental setting (below); empty value = drop the PC's value |
 
 The Mac marks video datagrams DSCP AF41 (`IP_TOS` 0x88) and macOS service class "interactive video", and paces them
 at 95% of its adapter's link speed (pref `net.pace` in Mbit/s, 0 = off) so a keyframe burst can't overflow the adapter.
@@ -108,6 +109,28 @@ the decoded picture being available (`dec`), Present() returning (`pres`). So `r
 right after whichever of present and the `0x03` packet comes later (the viewer reads packets on the thread that decodes
 and presents, so normally right after the `0x03`). Frames dropped, never decoded or older than ~1 s get no reply;
 a Mac that never sends `0x03` gets none. Linux viewers answer too (`pres` = SDL_RenderPresent returned).
+
+**Experimental settings (`E`).** The PC's settings window has an Experimental page (config.json `experimental`, key →
+value, absent = default). With the other settings, every viewer sends one message per key it knows: `E<key>=<value>`
+(decimal; on/off as `1`/`0`) when the user set it, `E<key>=` when it is at its default. No reset message is needed: the
+PC always lists every key. The Mac (`Exp`, `mac/Sources/Display/Experimental.swift`) keeps the PC's values in memory
+until the PC link ends; a PC value wins over the Mac pref of the same name (`defaults write`), which wins over the
+built-in default. Unknown keys and values outside the range are ignored; the Mac logs `experimental: key=value (from PC)`
+once per change. Old Macs ignore `E`. Each message is under 64 bytes.
+
+| Key | Values | Default | Applies |
+|---|---|---|---|
+| `enc.ltr` | 0/1 | 0 | at the next `X` (≤ 2 s; encoder restart) |
+| `enc.sendq` | 0/1 | 1 | encoder restart within 100 ms |
+| `enc.color` | 0/1 | 1 | capture colour change and encoder restart within 100 ms |
+| `enc.refine` | 0–4 (PC offers 0–2) | 1 | next tick |
+| `enc.refine.yield` | 0/1 | 1 | next tick |
+| `cap.away` | 0–60000 ms | 500 | next tick |
+| `cap.inactive` | 0–120 fps | 30 | next tick |
+| `net.fec` | 0–1000 chunks per parity | 20 | at the next `X` |
+| `enc.llrc` | 0/1 | none (the viewer's `L`) | at the next `L` (encoder restart) |
+
+The page also holds "Local predicted pointer", which is PC-only and stays in `kvm.json` `local_cursor` (on by default).
 
 ## Side-channel packets (Mac → PC, same UDP socket as the video)
 

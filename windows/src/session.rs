@@ -192,6 +192,7 @@ fn modified(path: &std::path::Path) -> Option<SystemTime> {
 /// One connection to the Mac, from connect to disconnect.
 fn link_once(macs: &Macs, cmds: &Receiver<Command>, state: &Shared, notify: &impl Fn(), remembered: &mut HashSet<usize>, cursors: &Arc<CursorStore>) -> Outcome {
     let mut cfg = Config::load();
+    viewer::set_experimental(&cfg.experimental);
     let cfg_path = config::dir().join("config.json");
     let mut cfg_mtime = modified(&cfg_path);
 
@@ -463,6 +464,7 @@ fn link_once(macs: &Macs, cmds: &Receiver<Command>, state: &Shared, notify: &imp
                     .filter(|id| new.displays.get(*id).filter(|d| d.enabled).map(|d| (d.width, d.height, &d.monitor, d.fullscreen)) != cfg.displays.get(*id).map(|d| (d.width, d.height, &d.monitor, d.fullscreen)))
                     .collect();
                 cfg = new;
+                viewer::set_experimental(&cfg.experimental); // viewers resend within a second
                 send(layout_msg(&cfg));
                 for id in changed {
                     turn_off(id, &mut viewers, &mut pending_add, &mut send);

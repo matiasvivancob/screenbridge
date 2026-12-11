@@ -12,6 +12,7 @@ Paths relative to the repo root (`~/Github/screenbridge` on the Mac, `D:\Github\
 | `Sources/KVM/Clipboard.swift` | Clipboard text/PNG/`KVMFILES` sync |
 | `Sources/Display/Agent.swift` | Link to the PC viewer, session, per-display settings, approvals |
 | `Sources/Display/Screen.swift` | One virtual display: create, capture (ScreenCaptureKit), encode (VideoToolbox/soft), send, stats |
+| `Sources/Display/Experimental.swift` | `Exp`: experimental values from the PC (`E<key>=<value>`), read before the Mac prefs |
 | `Sources/Display/Cursor.swift` | Cursor overlay messages |
 | `Sources/Mouse/Pointer.swift` | Per-device speed/accel, scroll direction, watchdog |
 | `Sources/Mouse/Gestures.swift` | Middle-drag scroll, button gestures, Blender remap |
@@ -30,7 +31,7 @@ Paths relative to the repo root (`~/Github/screenbridge` on the Mac, `D:\Github\
 | `src/pointer.rs` | Local predicted pointer: cursor state v2 (kind `0x05`) parsing, move log, prediction/reconciliation, clamping, gain learning (std only; tests: `rustc --edition 2024 --test windows/src/pointer.rs`) |
 | `src/loss.rs` | Loss recovery: FEC parity (kind `0x04`) and LTR acks/refresh policy (`A`, `R`, `X`); shared with Linux; tests: `rustc --edition 2024 --test windows/src/loss.rs` |
 | `src/session.rs`, `src/video.rs` | Link/session handling and decode |
-| `src/config.rs`, `src/settings.rs`, `src/tray.rs` | Config dir, egui settings, tray |
+| `src/config.rs`, `src/settings.rs`, `src/tray.rs` | Config dir, egui settings (Experimental page: `config::EXPERIMENTS`), tray |
 | `bench-run.cmd` / `bench-run.vbs` | Launched by scheduled task `sbrun`; keep |
 
 ## Linux app (`linux/`, Rust; Deck checkout, branch `linux`, uncommitted)
