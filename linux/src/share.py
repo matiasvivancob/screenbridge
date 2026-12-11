@@ -4,7 +4,7 @@
 # viewer's screen if it said: width, height, width in points, and 1 to turn this machine's own screens off while it
 # shows (only beside a virtual monitor). `share.py restore <token file>` turns them back on (share.rs, after each share
 # and at start, so a crash can't leave them off).
-import ctypes, json, math, os, random, shutil, signal, subprocess, sys, time
+import ctypes, json, math, os, random, shutil, signal, subprocess, sys
 
 import gi
 gi.require_version("Gst", "1.0")
@@ -56,11 +56,7 @@ def turn(desk, names, on):
     if desk == "kde":
         kscreen(*(f"output.{n}.{'enable' if on else 'disable'}" for n in names))
         return
-    for _ in range(30):  # GNOME lists the new virtual monitor ("Meta-0") a moment after the portal starts
-        serial, monitors, logical, _ = mutter("GetCurrentState")
-        if on or any(c[0].startswith("Meta-") for l in logical for c in l[5]):
-            break
-        time.sleep(0.1)
+    serial, monitors, logical, _ = mutter("GetCurrentState")
     if not on:  # it may also turn on screens that were off (a closed laptop panel): all but the virtual ones go
         names = [c[0] for l in logical for c in l[5] if not c[0].startswith("Meta-")]
     mode = {m[0][0]: next((x for x in m[1] if x[6].get("is-current")), None) or next((x for x in m[1] if x[6].get("is-preferred")), m[1][0]) for m in monitors}
@@ -211,19 +207,33 @@ def portal():
             fit(*map(int, sys.argv[3:6]))
     except Exception as e:
         print("share: keeps its resolution:", repr(e), file=sys.stderr, flush=True)
-    try:
-        if kind == 4 and before:
+    tries = [40]
+
+    def own_screens():
+        """Run from the main loop once the video runs: GNOME only adds the virtual monitor ("Meta-0") when its stream
+        starts. Retried every 250 ms until it's there (10 s at most)."""
+        try:
+            if kind != 4 or not before:
+                return False
             desk, names = before
             if len(sys.argv) > 6 and sys.argv[6] == "1":
+                if desk == "gnome" and not any(n.startswith("Meta-") for n in screens()[1]):
+                    tries[0] -= 1
+                    if tries[0]:
+                        return True
+                    raise RuntimeError("the virtual monitor never appeared")
                 with open(blanked, "w") as f:  # written first: restore() needs it even if this dies halfway
                     json.dump(before, f)
                 turn(desk, names, False)
-                print("share: own screens off:", *names, file=sys.stderr, flush=True)
+                print("share: own screens off", file=sys.stderr, flush=True)
             else:  # KDE may bring back an earlier "off" for this set of screens
                 on = screens()[1]
                 turn(desk, [n for n in names if n not in on], True)
-    except Exception as e:
-        print("share: own screens unchanged:", repr(e), file=sys.stderr, flush=True)
+        except Exception as e:
+            print("share: own screens unchanged:", repr(e), file=sys.stderr, flush=True)
+        return False
+
+    GLib.timeout_add(250, own_screens)
 
     def source():
         _, fds = bus.call_with_unix_fd_list_sync(name, path, cast, "OpenPipeWireRemote", GLib.Variant("(oa{sv})", (session, {})), None, 0, -1, None, None)
