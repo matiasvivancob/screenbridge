@@ -50,6 +50,18 @@ pub struct Spec {
     pub cursors: Arc<CursorStore>,
 }
 
+/// The Mac's experimental settings as back-channel messages (config.json `experimental`), set by the session; every
+/// viewer sends them with its other settings.
+static EXPERIMENTAL: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+pub fn set_experimental(map: &std::collections::BTreeMap<String, serde_json::Value>) {
+    *EXPERIMENTAL.lock().unwrap() = crate::config::experimental_messages(map);
+}
+
+fn experimental() -> Vec<String> {
+    EXPERIMENTAL.lock().unwrap().clone()
+}
+
 /// Lets the owner close a viewer from another thread.
 pub struct Handle {
     hwnd: isize,
@@ -493,6 +505,7 @@ fn receive(sock: UdpSocket, hwnd: isize, title: String, size: Arc<AtomicU64>, cm
     // Bit 2: cursor state v2 for the local predicted pointer (kvm.json `local_cursor`).
     let capabilities = || if crate::kvm::local_cursor() { pointer::CAPABILITIES } else { loss::CAPABILITIES };
     settings.insert(b'X', capabilities().as_bytes().to_vec());
+    let mut exp = experimental(); // `E<key>=<value>`, sent with the settings
     let mut probe = Probe::new();
     probe.set_bench(crate::config::dir().join("bench.txt").exists());
     let (mut frames, mut bytes, mut dec_time, mut stat_t) = (0u32, 0usize, Duration::ZERO, Instant::now());
@@ -808,6 +821,9 @@ fn receive(sock: UdpSocket, hwnd: isize, title: String, size: Arc<AtomicU64>, cm
                 for s in settings.values() {
                     let _ = sock.send_to(s, p);
                 }
+                for e in &exp {
+                    let _ = sock.send_to(e.as_bytes(), p);
+                }
                 settings_sent = Some(Instant::now());
             }
             // Each keyframe is a burst of hundreds of packets on a link the three displays share, so: none while a
@@ -847,6 +863,10 @@ fn receive(sock: UdpSocket, hwnd: isize, title: String, size: Arc<AtomicU64>, cm
             }
             if settings.get(&b'X').map(Vec::as_slice) != Some(capabilities().as_bytes()) {
                 settings.insert(b'X', capabilities().as_bytes().to_vec()); // kvm.json `local_cursor` changed
+                settings_sent = None;
+            }
+            if *EXPERIMENTAL.lock().unwrap() != exp {
+                exp = experimental(); // saved on the Experimental page
                 settings_sent = None;
             }
             // Benchmark: with a bench.txt in the settings folder, keep every statistics line plus a `video,` row

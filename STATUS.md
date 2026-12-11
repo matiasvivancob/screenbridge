@@ -2,6 +2,12 @@
 
 Last updated: 2026-12-10. Update this whenever state changes.
 
+## 2026-12-11: Experimental page (worktree `wt-exp`, uncommitted; PC/Linux type-checked and tested, Swift not compiled, nothing run)
+- Owner rule: new ideas and tests ship as experimental switches, each off (at today's behaviour) by default. Every future idea gets a key in `config::EXPERIMENTS` (and `Exp.ranges` on the Mac if the Mac reads it), at a default that changes nothing.
+- PC settings → Experimental (last tab): Local predicted pointer (kvm.json `local_cursor`, unchanged location), Long-term reference recovery (`enc.ltr`), Encoder send queue (`enc.sendq`), Matched colour tags (`enc.color`), Still-picture refinement passes (`enc.refine` 0/1/2), Refinement yields to busy displays (`enc.refine.yield`), Side-screen slowdown delay (`cap.away` ms), Side-screen frame rate (`cap.inactive`), FEC parity (`net.fec`), Low-latency rate control (`enc.llrc`). Each row shows Default/Changed; "Reset all to defaults". Saved in config.json `experimental` (absent = default; a value equal to the default is removed).
+- Transport: viewers (PC and Linux) send `E<key>=<value>` / `E<key>=` for every key with their settings every 2 s (docs/PROTOCOL.md "Experimental settings"). The Mac's `Exp` holds them until the PC link ends; PC value > Mac `defaults` pref > built-in default. With an empty map the Mac behaves exactly as beta.7 (its own prefs still work).
+- Mac: `cap.*`/`enc.refine*` are now read every tick (so a `defaults write` also applies live); `enc.ltr`/`net.fec` at each `X`, `enc.llrc` at each `L`; `enc.sendq`/`enc.color` changes from the PC restart that display's encoder (colour also updates the capture configuration live). Log: `experimental: key=value (from PC)`, `experimental: PC values cleared`.
+
 ## 2026-12-11: Mac encode latency (worktree `wt-encode`, uncommitted; PC/Linux type-checked, Swift not compiled, nothing run)
 - Why: real use (M1 Pro, 3 displays, HEVC, speed priority) measured `enc` p50 10.8-12.8 / p95 15-17 ms, ~85% of capture→present; vtbench alone gets 1440p to ~8.5 ms.
 - Send queue (pref `enc.sendq`, default on): the VideoToolbox output callback stamps `t_encoded` and hands the sample buffer to a serial per-display queue; Annex-B copy, packetizing, FEC, pacer and probe run there. New `send` column in `latency display N` (encoder output → last datagram handed to the socket, queue wait included); `back`/`net` now also hold that wait.
