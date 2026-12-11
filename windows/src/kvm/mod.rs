@@ -118,8 +118,9 @@ pub struct Target {
     pub hotkey: String,
 }
 
-/// Machines saved by IP only take the id and name they announce from that IP. True if any changed.
-pub fn adopt(targets: &mut [Target], heard: &[config::Machine]) -> bool {
+/// Machines saved by IP only take the id and name they announce from that IP, and two entries for one id become one
+/// (keeping a hotkey either had). True if any changed.
+pub fn adopt(targets: &mut Vec<Target>, heard: &[config::Machine]) -> bool {
     let mut changed = false;
     for t in targets.iter_mut().filter(|t| t.id.is_empty()) {
         let ip = t.address.rsplit_once(':').map_or(t.address.as_str(), |(h, _)| h);
@@ -127,6 +128,19 @@ pub fn adopt(targets: &mut [Target], heard: &[config::Machine]) -> bool {
             t.id = m.id.clone();
             t.name = m.name.clone();
             changed = true;
+        }
+    }
+    let mut i = 0;
+    while i < targets.len() {
+        match (0..i).find(|&j| !targets[i].id.is_empty() && targets[j].id == targets[i].id) {
+            Some(j) => {
+                let t = targets.remove(i);
+                if targets[j].hotkey.is_empty() {
+                    targets[j].hotkey = t.hotkey;
+                }
+                changed = true;
+            }
+            None => i += 1,
         }
     }
     changed
@@ -757,6 +771,10 @@ mod tests {
         assert_eq!((c.machines[0].id.as_str(), c.machines[0].name.as_str()), ("abc123", "steamdeck"));
         let json = serde_json::to_string(&c).unwrap();
         assert!(!json.contains("\"deck\"") && !json.contains("deck_hotkey"));
+        // A second entry for the same machine merges into the first and keeps the hotkey.
+        let mut two = vec![Target { id: "abc123".into(), name: "bazzite".into(), ..Default::default() }, Target { address: "192.168.1.110".into(), hotkey: "Ctrl+End".into(), ..Default::default() }];
+        assert!(adopt(&mut two, &heard));
+        assert_eq!((two.len(), two[0].hotkey.as_str()), (1, "Ctrl+End"));
         // Found by id at its new IP from then on.
         assert_eq!(target_addr_in(&c.machines[0], &[config::Machine { ip: "192.168.1.120".into(), ..heard[0].clone() }]), ("192.168.1.120".into(), 47812));
     }
