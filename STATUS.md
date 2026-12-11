@@ -32,7 +32,7 @@ Last updated: 2026-12-10. Update this whenever state changes.
 
 ## 2026-12-11: screen off on GNOME, share.py dies with the app
 - GNOME only adds the portal's virtual monitor (`Meta-N`) once its stream runs: share.py now turns screens off from the main loop, retrying every 250 ms until it is there (10 s at most), then turns off every other screen (Mutter can also switch on a closed laptop panel when the monitor set changes). Before, it refused ("no other screen would stay on") and nothing went dark on brellias-server.
-- GNOME virtual monitor size: share.py asks the stream for the viewer's width/height at 60 fps (Mutter sizes `Meta-N` from the negotiated caps; 1280x720 otherwise). If negotiation fails it starts over without a size.
+- GNOME virtual monitor size: share.py asks the stream for the viewer's width/height (Mutter sizes `Meta-N` from the negotiated caps; 1280x720 otherwise; a fixed framerate in the caps fails). If negotiation fails it starts over without a size. Verified on brellias-server 2026-12-11: Meta-0 2560x1440@60, ~42 fps while the pointer moves, 1 fps idle; screens off and back on. CPU while sharing: gnome-shell ~58%, share.py ~58% (system-memory BGRx copy into VA; DMA-BUF not tried on GNOME).
 - share.py sets PR_SET_PDEATHSIG, so a killed ScreenBridge no longer leaves it holding the portal session and virtual monitor.
 
 ## 2026-12-10: Start menu entry for the self-updating PC copy
