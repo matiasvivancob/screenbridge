@@ -30,6 +30,10 @@ Last updated: 2026-12-10. Update this whenever state changes.
 ## 2026-12-10: VideoToolbox latency benchmark `tools/vtbench/` (written in a Linux container; not yet compiled or run)
 - Standalone Swift CLI to find the real HEVC encode floor on the M1 Pro and why the app sees ~7 ms vs ~1.7 ms synthetic: formats/content/resolution, back-to-back and throughput, a one-at-a-time settings sweep, desktop-like cadence x timestamp style, idle gaps (0/50/200/1000 ms), 3 sessions at once, and (`--sck`) real ScreenCaptureKit surfaces vs copies. `sh tools/vtbench/build.sh && tools/vtbench/vtbench` (~2.5 min, `--quick` ~30 s); README in the folder.
 
+## 2026-12-11: screen off on GNOME, share.py dies with the app
+- GNOME lists the portal's virtual monitor (`Meta-N`) a moment after Start: share.py now waits up to 3 s for it, then turns off every other screen (Mutter can also switch on a closed laptop panel when the monitor set changes). Before, it refused ("no other screen would stay on") and nothing went dark on brellias-server.
+- share.py sets PR_SET_PDEATHSIG, so a killed ScreenBridge no longer leaves it holding the portal session and virtual monitor.
+
 ## 2026-12-10: Start menu entry for the self-updating PC copy
 - The tray adds `%APPDATA%\Microsoft\Windows\Start Menu\Programs\ScreenBridge.lnk` when it runs from `%LOCALAPPDATA%\Programs\ScreenBridge` and the entry is missing (`update::start_menu_entry`, IShellLinkW; logged in update.log). No Startup/Run entry.
 

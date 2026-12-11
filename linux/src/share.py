@@ -4,7 +4,7 @@
 # viewer's screen if it said: width, height, width in points, and 1 to turn this machine's own screens off while it
 # shows (only beside a virtual monitor). `share.py restore <token file>` turns them back on (share.rs, after each share
 # and at start, so a crash can't leave them off).
-import json, math, os, random, shutil, signal, subprocess, sys
+import ctypes, json, math, os, random, shutil, signal, subprocess, sys, time
 
 import gi
 gi.require_version("Gst", "1.0")
@@ -14,6 +14,10 @@ token_file = sys.argv[2]
 kbps = 0 if sys.argv[1] == "restore" else int(sys.argv[1])
 blanked = os.path.join(os.path.dirname(token_file), "blanked.json")
 signal.signal(signal.SIGTERM, signal.SIG_DFL)
+# Dies with ScreenBridge (even a SIGKILL), so the portal session and its virtual monitor go too.
+ctypes.CDLL(None).prctl(1, signal.SIGKILL)  # PR_SET_PDEATHSIG
+if os.getppid() == 1:
+    sys.exit(1)
 Gst.init(None)
 loop = GLib.MainLoop()
 
@@ -52,7 +56,13 @@ def turn(desk, names, on):
     if desk == "kde":
         kscreen(*(f"output.{n}.{'enable' if on else 'disable'}" for n in names))
         return
-    serial, monitors, logical, _ = mutter("GetCurrentState")
+    for _ in range(30):  # GNOME lists the new virtual monitor ("Meta-0") a moment after the portal starts
+        serial, monitors, logical, _ = mutter("GetCurrentState")
+        if on or any(c[0].startswith("Meta-") for l in logical for c in l[5]):
+            break
+        time.sleep(0.1)
+    if not on:  # it may also turn on screens that were off (a closed laptop panel): all but the virtual ones go
+        names = [c[0] for l in logical for c in l[5] if not c[0].startswith("Meta-")]
     mode = {m[0][0]: next((x for x in m[1] if x[6].get("is-current")), None) or next((x for x in m[1] if x[6].get("is-preferred")), m[1][0]) for m in monitors}
     keep = logical if on else [l for l in logical if not {c[0] for c in l[5]} & set(names)]
     if not keep:
