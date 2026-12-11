@@ -213,7 +213,7 @@ impl Settings {
             config,
             monitors: config::monitors(),
             macs: config::load_discovered(),
-            machines: config::load_machines(),
+            machines: config::current_machines(),
             next_discovery: Instant::now() + DISCOVERY_INTERVAL,
             error: None,
             saved_notice: false,
@@ -277,7 +277,7 @@ impl eframe::App for Settings {
         let now = Instant::now();
         if now >= self.next_discovery {
             self.macs = config::load_discovered();
-            self.machines = config::load_machines();
+            self.machines = config::current_machines();
             self.kvm_state = kvm::load_state();
             self.status = load_status();
             self.next_discovery = now + DISCOVERY_INTERVAL;

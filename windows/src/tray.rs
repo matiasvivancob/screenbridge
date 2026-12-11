@@ -87,6 +87,11 @@ pub fn run() {
             })
         });
         *APP.lock().unwrap() = Some(App { state, link: tx, thread: Some(thread) });
+        // Old duplicates in kvm.json (a Deck saved by IP and again by id) become one before the engine reads it.
+        let mut k = crate::kvm::KvmCfg::load();
+        if crate::kvm::adopt(&mut k.machines, &crate::config::current_machines()) {
+            _ = k.save();
+        }
         crate::kvm::start(move || {
             _ = PostMessageW(Some(HWND(h as _)), WM_STATUS, WPARAM(0), LPARAM(0));
         });

@@ -25,6 +25,9 @@ pub fn discover(macs: Macs) {
     let mut buf = [0u8; 2048];
     let mut saved = Instant::now() - Duration::from_secs(60);
     let mut machines = config::load_machines();
+    if config::merge_machines(&mut machines) {
+        config::save_machines(&machines); // duplicates left by older versions go at once, not at the next announcement
+    }
     let mut saved_m = Instant::now() - Duration::from_secs(60);
     loop {
         let Ok((n, from)) = sock.recv_from(&mut buf) else { continue };
