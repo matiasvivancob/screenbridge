@@ -306,7 +306,7 @@ final class LatencyStats {
     private var since = nowUs()
     private var frames = 0, keys = 0, refines = 0, same = 0, bytes = 0
     private var refreshes = 0, keyRequests = 0, refreshRequests = 0, parityBytes = 0
-    private var cap: [Double] = [], area: [Double] = [], enc: [Double] = []
+    private var cap: [Double] = [], area: [Double] = [], enc: [Double] = [], snd: [Double] = []
     private var net: [Double] = [], back: [Double] = [], rx: [Double] = [], dec: [Double] = [], pres: [Double] = [], e2e: [Double] = []
 
     /// A captured frame: capture lag (ms, compositor frame time -> our callback) and changed area (% of the screen).
@@ -319,8 +319,9 @@ final class LatencyStats {
     }
 
     /// An encoded frame went out: `bytes` on the wire (headers included; `parity` of them FEC), encode = capture
-    /// callback -> encoder output. `refresh`: an LTR refresh (a P-frame sent instead of a keyframe after a loss).
-    func sent(bytes n: Int, parity: Int, key: Bool, refresh: Bool, refine: Bool, encodeMs: Double) {
+    /// callback -> encoder output; send = encoder output -> the frame's last datagram handed to the socket (send queue
+    /// wait, Annex-B copy, FEC, pacer). `refresh`: an LTR refresh (a P-frame sent instead of a keyframe after a loss).
+    func sent(bytes n: Int, parity: Int, key: Bool, refresh: Bool, refine: Bool, encodeMs: Double, sendMs: Double) {
         lock.withLock {
             frames += 1
             bytes += n
@@ -329,6 +330,7 @@ final class LatencyStats {
             if refresh { refreshes += 1 }
             if refine { refines += 1 }
             enc.append(encodeMs)
+            snd.append(sendMs)
         }
     }
 
@@ -369,7 +371,7 @@ final class LatencyStats {
                           display + 1, Double(frames) / secs, Double(bytes) / secs / 1000, Double(bytes) * 8 / secs / 1e6,
                           keys, refines, same, drops(), refreshes, keyRequests, refreshRequests,
                           bytes > 0 ? Double(parityBytes) / Double(bytes) * 100 : 0)
-        line += f("cap", &cap) + f("enc", &enc) + f("net", &net) + f("back", &back) + f("rx", &rx)
+        line += f("cap", &cap) + f("enc", &enc) + f("send", &snd) + f("net", &net) + f("back", &back) + f("rx", &rx)
         line += f("dec", &dec) + f("pres", &pres) + f("e2e", &e2e) + f("area%", &area)
         line += " (n p50/p95/max ms)"
         var title = String(format: "Mac encode %.1f ms (max %.1f)", encP50, encMax)
@@ -379,6 +381,20 @@ final class LatencyStats {
         since = now
         lock.unlock()
         return (line, title)
+    }
+}
+
+/// When each display last handed a captured frame to the encoder. All displays share one media engine, so a
+/// refinement re-encode (a whole extra frame of engine time) waits while another display is busy (pref `enc.refine.yield`).
+enum EngineBusy {
+    private static let lock = NSLock()
+    private static var last: [Int: UInt64] = [:] // display index -> uptime ns of its last captured frame sent to the encoder
+
+    static func mark(_ index: Int, _ now: UInt64) { lock.withLock { last[index] = now } }
+    static func clear(_ index: Int) { lock.withLock { _ = last.removeValue(forKey: index) } }
+    /// Another display encoded a captured frame within the last 100 ms (one tick).
+    static func othersBusy(_ index: Int, _ now: UInt64) -> Bool {
+        lock.withLock { last.contains { $0.key != index && now &- $0.value < 100_000_000 } }
     }
 }
 
@@ -414,10 +430,26 @@ final class Screen: NSObject, SCStreamOutput, SCStreamDelegate {
     var lastForced: UInt64 = 0
     var pts: CMTimeValue = 0
     // Pointer-based frame-rate cap and post-motion refinement (tick(), every 100 ms on q):
-    /// Pref `cap.inactive`: fps for a display the pointer has left for 3 s (0 = never cap). Only the capture rate changes.
+    /// Pref `cap.inactive`: fps for a display the pointer has left (0 = never cap). Only the capture rate changes.
     private let inactiveFps = UserDefaults.standard.object(forKey: "cap.inactive") as? Int ?? 30
-    /// Pref `enc.refine`: re-encode the still picture twice after motion stops, so the encoder can sharpen it.
-    private let refineOn = UserDefaults.standard.object(forKey: "enc.refine") as? Bool ?? true
+    /// Pref `cap.away` (ms, default 500; was a fixed 3000): how long the pointer must be away before `cap.inactive` applies.
+    private let awayNs = UInt64(max(0, UserDefaults.standard.object(forKey: "cap.away") as? Int ?? 500)) * 1_000_000
+    /// Pref `enc.refine`: how many times the still picture is re-encoded after motion stops, so the encoder can sharpen
+    /// it (default 1, was 2; 0 = off; an old bool true reads as 1).
+    private let refineCount = max(0, min(4, UserDefaults.standard.object(forKey: "enc.refine") as? Int ?? 1))
+    /// Pref `enc.refine.yield` (default true): a refinement waits (up to 1 s) while another display is encoding motion.
+    private let refineYield = UserDefaults.standard.object(forKey: "enc.refine.yield") as? Bool ?? true
+    private var refineWaits = 0 // on q: ticks the pending refinement has waited for other displays
+    /// Pref `enc.sendq` (default true): the encoder's output callback only hands the frame to `sendQ` and returns, so
+    /// packetizing, FEC, the pacer and the sockets never hold up this session's (or another's) next encoded frame.
+    static let sendQPref = UserDefaults.standard.object(forKey: "enc.sendq") as? Bool ?? true
+    /// Serial per display: frames leave in encode order. Only used when `enc.sendq` is on.
+    let sendQ: DispatchQueue
+    /// Pref `enc.color` (default true): capture in sRGB with the BT.709 matrix (what the PC viewer assumes) and tag the
+    /// encoder with the colour of capture's buffers, so VideoToolbox has nothing to convert.
+    static let colorPref = UserDefaults.standard.object(forKey: "enc.color") as? Bool ?? true
+    private var colorTags: [CFString: String] = [:] // on q: session colour keys -> capture's buffer values
+    private var colorCheckIn = 0 // on q: frames until capture's colour tags are looked at again
     private var ticker: DispatchSourceTimer?
     var inactive = false // on q
     private var awaySince: UInt64 = 0 // on q: uptime ns when the pointer left this display; 0 = it is here
@@ -448,6 +480,7 @@ final class Screen: NSObject, SCStreamOutput, SCStreamDelegate {
         self.h = h
         self.link = link
         q = DispatchQueue(label: "screen\(index)", qos: .userInteractive)
+        sendQ = DispatchQueue(label: "send\(index)", qos: .userInteractive)
         Activity.setDisplayVisible(index: index, visible: true)
         let d = CGVirtualDisplayDescriptor()
         d.queue = DispatchQueue.main
@@ -494,6 +527,11 @@ final class Screen: NSObject, SCStreamOutput, SCStreamDelegate {
                                         refreshRate: CGFloat(fps))
         }
         if !display.apply(s) { log("display \(index + 1): \(fps) Hz mode rejected") }
+        // What macOS actually runs (a 120 Hz request that silently stays at 60 shows here).
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+            guard let self, let m = CGDisplayCopyDisplayMode(self.display.displayID) else { return }
+            log("display \(self.index + 1): mode \(m.pixelWidth)x\(m.pixelHeight) at \(Int(m.refreshRate.rounded())) Hz (asked \(fps))")
+        }
     }
 
     /// (Re)creates the encoder from `enc`. False if it couldn't be set up.
@@ -568,6 +606,7 @@ final class Screen: NSObject, SCStreamOutput, SCStreamDelegate {
             props[kVTCompressionPropertyKey_MaxFrameDelayCount] = NSNumber(value: 0)
         }
         if enc.speed { props[kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality] = kCFBooleanTrue }
+        for (k, v) in colorTags { props[k] = v as CFString } // capture's colour, learnt from its first frame (matchColor)
         for (k, v) in props {
             let r = VTSessionSetProperty(s, key: k, value: v)
             if r != noErr { log("display \(index + 1): \(k) rejected (\(r))") }
@@ -709,17 +748,17 @@ final class Screen: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     /// On q every 100 ms.
-    /// 1. A display the pointer left 3 s ago captures at `cap.inactive` fps; it gets its full rate back within 100 ms of
+    /// 1. A display the pointer left `cap.away` ago (default 0.5 s) captures at `cap.inactive` fps; it gets its full rate back within 100 ms of
     ///    the pointer returning. Same encoder, no keyframe: only SCStream's minimum frame interval changes. This halves what
     ///    a busy side screen (a video, a build log) costs the shared media engine and the 100 Mbit link.
-    /// 2. After a burst of motion (4+ frames) and 300 ms of stillness, the still picture is encoded twice more: frames
+    /// 2. After a burst of motion (4+ frames) and 300 ms of stillness, the still picture is encoded `enc.refine` more times: frames
     ///    during motion are coarse, and a static screen otherwise never gets another frame to sharpen it.
     private func tick() {
         let now = DispatchTime.now().uptimeNanoseconds
         if inactiveFps > 0 && inactiveFps < enc.fps {
             let here = CGEvent(source: nil).map { CGDisplayBounds(display.displayID).contains($0.location) } ?? true
             if here { awaySince = 0 } else if awaySince == 0 { awaySince = now }
-            let want = !here && now - awaySince >= 3_000_000_000
+            let want = !here && now - awaySince >= awayNs
             if want != inactive {
                 inactive = want
                 applyFrameInterval()
@@ -729,12 +768,16 @@ final class Screen: NSObject, SCStreamOutput, SCStreamDelegate {
             applyFrameInterval()
         }
         if burst > 0 && now - lastCapture >= 300_000_000 {
-            if burst >= 4 && refineOn && !hidden { refinesLeft = 2 }
+            if burst >= 4 && refineCount > 0 && !hidden { refinesLeft = refineCount; refineWaits = 0 }
             burst = 0
         }
         if refinesLeft > 0 {
-            refinesLeft -= 1
-            if !hidden, let pb = last { encode(pb, captured: nowUs(), refine: true) }
+            if refineYield && refineWaits < 10 && EngineBusy.othersBusy(index, now) {
+                refineWaits += 1 // another display is in motion: don't take the engine from it
+            } else {
+                refinesLeft -= 1
+                if !hidden, let pb = last { encode(pb, captured: nowUs(), refine: true) }
+            }
         }
     }
 
@@ -773,6 +816,12 @@ final class Screen: NSObject, SCStreamOutput, SCStreamDelegate {
                 cfg.height = self.h
                 cfg.minimumFrameInterval = self.frameInterval
                 cfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+                if Self.colorPref {
+                    // What the PC viewer assumes (BT.709 matrix, video range, sRGB-like gamma, 709 primaries). Unset,
+                    // capture uses the virtual display's own colour space, which the encoder may then convert.
+                    cfg.colorSpaceName = CGColorSpace.sRGB
+                    cfg.colorMatrix = CGDisplayStream.yCbCrMatrix_ITU_R_709_2
+                }
                 cfg.showsCursor = !self.hasCursorOverlay
                 cfg.queueDepth = 6 // we keep one surface as `last`, the encoder holds a few
                 let st = SCStream(filter: SCContentFilter(display: scd, excludingWindows: []), configuration: cfg, delegate: self)
@@ -818,6 +867,7 @@ final class Screen: NSObject, SCStreamOutput, SCStreamDelegate {
             self.ticker?.cancel()
             self.ticker = nil
             self.refinesLeft = 0
+            EngineBusy.clear(self.index)
             if let s = self.session { VTCompressionSessionInvalidate(s) }
             self.session = nil
             self.last = nil
@@ -856,8 +906,39 @@ final class Screen: NSObject, SCStreamOutput, SCStreamDelegate {
         if hidden || (unchanged && !forceKey && hasCursorOverlay) { return }
         burst += 1
         lastCapture = DispatchTime.now().uptimeNanoseconds
+        EngineBusy.mark(index, lastCapture)
         refinesLeft = 0
+        if Self.colorPref && !enc.codec.isSoftware { matchColor(pb) }
         encode(pb, captured: captured)
+    }
+
+    /// On q, before encoding: gives the encoder the colour tags capture's buffers carry, so VideoToolbox doesn't convert
+    /// each frame (vtbench: a primaries mismatch cost +4 ms). Looked at on the first frame and every 300th after.
+    private func matchColor(_ pb: CVPixelBuffer) {
+        colorCheckIn -= 1
+        guard colorCheckIn <= 0 else { return }
+        colorCheckIn = 300
+        let a = CVBufferCopyAttachments(pb, .shouldPropagate) as NSDictionary?
+        var want: [CFString: String] = [:]
+        for (vtKey, cvKey) in [(kVTCompressionPropertyKey_ColorPrimaries, kCVImageBufferColorPrimariesKey),
+                               (kVTCompressionPropertyKey_TransferFunction, kCVImageBufferTransferFunctionKey),
+                               (kVTCompressionPropertyKey_YCbCrMatrix, kCVImageBufferYCbCrMatrixKey)] {
+            if let v = a?[cvKey as String] as? String { want[vtKey] = v }
+        }
+        guard want != colorTags else { return }
+        let first = colorTags.isEmpty
+        colorTags = want
+        let f = CVPixelBufferGetPixelFormatType(pb)
+        let fourcc = String(bytes: [24, 16, 8, 0].map { UInt8((f >> UInt32($0)) & 0xff) }, encoding: .ascii) ?? "\(f)"
+        log("display \(index + 1): capture \(fourcc) \(CVPixelBufferGetWidth(pb))x\(CVPixelBufferGetHeight(pb)), IOSurface \(CVPixelBufferGetIOSurface(pb) != nil ? "yes" : "NO"), colour \(want.isEmpty ? "untagged" : want.values.sorted().joined(separator: "/")); encoder tagged to match")
+        guard let s = session else { return }
+        let refused = want.filter { VTSessionSetProperty(s, key: $0.key, value: $0.value as CFString) != noErr }
+        if !refused.isEmpty {
+            log("display \(index + 1): encoder refused a colour tag on the fly, recreating it")
+            makeSession()
+        } else if !first {
+            forceKey = true // new tags go out with the next parameter sets
+        }
     }
 
     /// On q. 1 fps while hidden keeps `last` fresh for the keyframe sent on restore.
@@ -902,8 +983,14 @@ final class Screen: NSObject, SCStreamOutput, SCStreamDelegate {
             s, imageBuffer: pb, presentationTimeStamp: CMTime(value: pts, timescale: CMTimeScale(enc.fps)),
             duration: .invalid, frameProperties: props, infoFlagsOut: nil
         ) { [weak self] status, _, sb in
+            let encoded = nowUs() // the probe's t_encoded stays the callback's entry, whichever thread sends
             guard status == noErr, let sb, let self else { return }
-            self.shipVT(sb, codec: codec, captured: captured, encoded: nowUs(), refine: refine, refresh: refresh)
+            if Self.sendQPref {
+                // Return to VideoToolbox at once; the retained sample buffer is copied out on sendQ.
+                self.sendQ.async { self.shipVT(sb, codec: codec, captured: captured, encoded: encoded, refine: refine, refresh: refresh) }
+            } else {
+                self.shipVT(sb, codec: codec, captured: captured, encoded: encoded, refine: refine, refresh: refresh)
+            }
         }
         // A session that keeps refusing frames is a dead display: say so instead of streaming nothing forever.
         if r == noErr {
@@ -984,7 +1071,8 @@ final class Screen: NSObject, SCStreamOutput, SCStreamDelegate {
         }
     }
 
-    /// Hardware (VideoToolbox) output -> Annex-B bytes -> sendFrame. Runs on VideoToolbox's output thread.
+    /// Hardware (VideoToolbox) output -> Annex-B bytes -> sendFrame. Runs on sendQ (pref `enc.sendq`), else on
+    /// VideoToolbox's output thread.
     func shipVT(_ sb: CMSampleBuffer, codec: VideoCodec, captured: UInt64, encoded: UInt64, refine: Bool, refresh: Bool) {
         let att = (CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: false) as? [[String: Any]])?.first
         let key = !((att?[kCMSampleAttachmentKey_NotSync as String] as? Bool) ?? false)
@@ -1090,7 +1178,7 @@ final class Screen: NSObject, SCStreamOutput, SCStreamDelegate {
         link.send(probe)
         frameID &+= 1
         stats.sent(bytes: out.count + count * HDR + parityBytes, parity: parityBytes, key: key, refresh: ltrRefresh,
-                   refine: refine, encodeMs: Double(encoded &- captured) / 1000)
+                   refine: refine, encodeMs: Double(encoded &- captured) / 1000, sendMs: Double(nowUs() &- encoded) / 1000)
         report()
     }
 }

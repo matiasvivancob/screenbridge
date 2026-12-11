@@ -305,8 +305,8 @@ fn link_once(macs: &Macs, cmds: &Receiver<Command>, state: &Shared, notify: &imp
             .collect();
         json!({"type": "layout", "displays": displays})
     };
-    let settings_json = |cfg: &Config, id: usize| {
-        let (codec, mbps, fps) = cfg.stream(id);
+    let settings_json = |cfg: &Config, id: usize, fps: u32| {
+        let (codec, mbps, _) = cfg.stream(id);
         json!({"codec": codec.json(),
                "mbps": mbps, "fps": fps, "speed": cfg.speed, "low_latency_rc": cfg.low_latency_rc})
     };
@@ -326,6 +326,7 @@ fn link_once(macs: &Macs, cmds: &Receiver<Command>, state: &Shared, notify: &imp
             None => return, // its monitor is unplugged: the Mac gets no ghost display
         };
         let (label, key) = identity(&monitors, id, &d.monitor);
+        let fps = config::resolve_fps(cfg.stream(id).2, &monitor.name); // "auto" follows this monitor's refresh rate
         let port = config::FIRST_VIDEO_PORT + id as u16;
         let token = *next_token;
         *next_token += 1;
@@ -340,7 +341,7 @@ fn link_once(macs: &Macs, cmds: &Receiver<Command>, state: &Shared, notify: &imp
             settings: viewer::Settings {
                 mbps: cfg.stream(id).1,
                 codec: cfg.stream(id).0,
-                fps120: cfg.stream(id).2 == 120,
+                fps120: fps == 120,
                 speed: cfg.speed,
                 low_latency_rc: cfg.low_latency_rc,
                 cursor_overlay: cfg.cursor_overlay,
@@ -363,7 +364,7 @@ fn link_once(macs: &Macs, cmds: &Receiver<Command>, state: &Shared, notify: &imp
             Some(h) => {
                 viewers.insert(id, (token, h));
                 pending.insert(id, Instant::now());
-                let settings = settings_json(cfg, id);
+                let settings = settings_json(cfg, id, fps);
                 send(json!({"type": "add", "display": {"id": id, "width": d.width & !1, "height": d.height & !1, "port": port, "label": label, "key": key}, "settings": settings}));
             }
             None => balloon(state, notify, "ScreenBridge", &format!("Couldn't open display {} (UDP port {port} is in use).", id + 1)),

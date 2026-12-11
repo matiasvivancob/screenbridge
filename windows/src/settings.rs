@@ -546,6 +546,8 @@ impl eframe::App for Settings {
                         .on_hover_text(
                             "120 frames per second gives smoother motion with more encoding work.",
                         );
+                    ui.radio_value(&mut self.config.fps, 0, "Auto")
+                        .on_hover_text("120 on monitors that refresh at 120 Hz or faster, 60 on the others.");
                 });
                 ui.label("Per display (blank = the settings above)");
                 for (index, display) in self.config.displays.iter_mut().enumerate() {
@@ -553,11 +555,12 @@ impl eframe::App for Settings {
                         ui.label(format!("Display {}", index + 1));
                         egui::ComboBox::from_id_salt(("fps", index))
                             .width(60.0)
-                            .selected_text(display.fps.map_or("fps".into(), |f| format!("{f} fps")))
+                            .selected_text(display.fps.map_or("fps".into(), |f| if f == 0 { "auto".into() } else { format!("{f} fps") }))
                             .show_ui(ui, |ui| {
                                 ui.selectable_value(&mut display.fps, None, "default");
                                 ui.selectable_value(&mut display.fps, Some(60), "60 fps");
                                 ui.selectable_value(&mut display.fps, Some(120), "120 fps");
+                                ui.selectable_value(&mut display.fps, Some(0), "auto");
                             });
                         egui::ComboBox::from_id_salt(("codec", index))
                             .width(70.0)

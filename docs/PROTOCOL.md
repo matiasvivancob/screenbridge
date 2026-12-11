@@ -150,13 +150,15 @@ On the Mac (`now` = arrival of the reply):
 Once a second per display, while frames flow, the Mac log gets:
 
 ```
-latency display 1: 59.8 fps 412 KB/s (3.3 Mbit/s) key 0 refine 0 same 0 drop 0 ltr 0 req K0/R0 fec 4.8% | cap 60 0.2/0.4/0.9 | enc 60 7.1/8.0/9.8 | net 58 0.8/1.1/2.0 | back 58 1.6/2.2/4.0 | rx 58 0.9/3.0/8.1 | dec 58 0.3/0.4/0.6 | pres 58 0.1/0.2/0.4 | e2e 58 9.5/12.0/18.3 | area% 60 1.2/30.0/100.0 (n p50/p95/max ms)
+latency display 1: 59.8 fps 412 KB/s (3.3 Mbit/s) key 0 refine 0 same 0 drop 0 ltr 0 req K0/R0 fec 4.8% | cap 60 0.2/0.4/0.9 | enc 60 7.1/8.0/9.8 | send 60 0.3/0.6/1.2 | net 58 0.8/1.1/2.0 | back 58 1.6/2.2/4.0 | rx 58 0.9/3.0/8.1 | dec 58 0.3/0.4/0.6 | pres 58 0.1/0.2/0.4 | e2e 58 9.5/12.0/18.3 | area% 60 1.2/30.0/100.0 (n p50/p95/max ms)
 ```
 
 `key`/`refine`: keyframes and still-picture refinements sent; `same`: captured frames that macOS reported as unchanged;
 `drop`: datagrams the Mac gave up on (adapter queue full); `ltr`: LTR refresh frames sent (instead of keyframes);
 `req K/R`: keyframe and refresh requests from the viewer; `fec`: parity share of the bytes sent. Each timing is count, p50/p95/max in ms: `cap` compositor
-frame time → capture callback, `enc` capture callback → encoder output, `net`/`back` as above, `rx` first → last chunk
+frame time → capture callback, `enc` capture callback → encoder output (entry of VideoToolbox's output callback), `send` encoder output → the
+frame's last datagram handed to the socket (Mac pref `enc.sendq` on: includes the wait on the display's send queue),
+`net`/`back` as above (`back` also holds the probe's own wait behind the frame on the Mac), `rx` first → last chunk
 on the PC (≈ frame size ÷ link speed: about 8 ms per 100 KB on 100 Mbit/s), `dec` = `dec_us − rx_us`,
 `pres` = `pres_us − dec_us`, `e2e` end to end. `area%` is the changed part of the screen per captured frame (from
 ScreenCaptureKit's dirty rectangles, not a time). With an older PC only the Mac-side columns appear.

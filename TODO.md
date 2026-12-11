@@ -36,6 +36,13 @@ Ordered roughly by value. Tick or delete items as they finish and mirror the res
 - [ ] Deck: edges, clipboard, tray, autostart, settings.
 - [ ] Retry DMA-BUF in `share.py` after a KWin/PipeWire update; Mac → Deck frame loss over Wi-Fi.
 
+## Mac encode latency (STATUS.md 2026-12-11, worktree `wt-encode`)
+- [ ] Build the Mac app (Swift not compiled). Check the log for `capture 420v …, IOSurface yes, colour …` per display, any `rejected`/`refused a colour tag`, and `mode … at 120 Hz` on a 120 fps display.
+- [ ] A/B one pref at a time, ~2 min of the same use each, compare `enc` and `send` p50/p95 in `latency display N`: `defaults write com.matiasvivancob.screenbridge enc.sendq -bool false`; `enc.color -bool false`; `enc.refine -int 2` / `0`; `enc.refine.yield -bool false`; `cap.away -int 3000`. Relaunch after each.
+- [ ] If `enc.color` changes picture colours on the PC (should look the same or more correct), report it.
+- [ ] 120 fps on the 1440p display: Settings → per display "120 fps" or "auto"; check the Mac log mode line and the viewer title fps. Watch the other displays' `enc` p95 (more engine load).
+- [ ] If contention still dominates p95: try `cap.inactive -int 20`, or staggering (vtbench F `3-staggered`).
+
 ## Local predicted pointer (STATUS.md 2026-12-11, worktree `wt-local-cursor`)
 - [ ] Build the Mac app (Swift not compiled yet); check the log for `cursor state v2` per display.
 - [ ] With `bench.txt`: `cursor,` rows: `lag_*` (what prediction hides) and `jump_*` (should stay a few points; large p95 = rubber-banding). Watch `corr*` settle near 1; far from 1 means the Mac's gain estimate (`PointerAck` scale) is wrong.

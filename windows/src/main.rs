@@ -53,7 +53,7 @@ fn main() {
         let settings = viewer::Settings {
             mbps: cfg.mbps,
             codec: cfg.codec,
-            fps120: cfg.fps == 120,
+            fps120: config::resolve_fps(cfg.fps, &m.name) == 120,
             speed: cfg.speed,
             low_latency_rc: cfg.low_latency_rc,
             cursor_overlay: cfg.cursor_overlay,

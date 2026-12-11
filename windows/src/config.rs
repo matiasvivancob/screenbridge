@@ -418,6 +418,29 @@ pub fn monitors() -> Vec<Monitor> {
 #[cfg(not(windows))]
 pub use crate::viewer::monitors;
 
+/// Frame rate for a display: `fps` 0 = auto, 120 on a monitor refreshing at 119 Hz or more (the Mac streams 60 or 120).
+pub fn resolve_fps(fps: u32, monitor_name: &str) -> u32 {
+    match fps {
+        0 if refresh_hz(monitor_name) >= 119 => 120,
+        0 => 60,
+        f => f,
+    }
+}
+
+/// Current refresh rate of a monitor by its GDI name (`Monitor::name`, `\\.\DISPLAYn`); 0 if unknown.
+#[cfg(windows)]
+pub fn refresh_hz(name: &str) -> u32 {
+    use windows::Win32::Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW};
+    let mut dm = DEVMODEW { dmSize: size_of::<DEVMODEW>() as u16, ..Default::default() };
+    let ok = unsafe { EnumDisplaySettingsW(&windows::core::HSTRING::from(name), ENUM_CURRENT_SETTINGS, &mut dm) }.as_bool();
+    if ok { dm.dmDisplayFrequency } else { 0 }
+}
+
+#[cfg(not(windows))]
+pub fn refresh_hz(_: &str) -> u32 {
+    0
+}
+
 /// Linux: from /etc/machine-id (a distrobox sees the host's), so the machine keeps one id even if its config.json is
 /// replaced or never saved (the server announced a new id at every start and the PC listed it 7 times).
 #[cfg(not(windows))]
