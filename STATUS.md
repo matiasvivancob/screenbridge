@@ -2,6 +2,18 @@
 
 Last updated: 2026-12-10. Update this whenever state changes.
 
+## 2026-12-11: stale machines cleanup (0.3.0-beta.6)
+- Found on the PC: machines.json had 11 "Brellias-Server" ids (old builds gave the server a new id per start; since beta.3 it is stable, from /etc/machine-id) and kvm.json had the Deck twice (`""` id with the hotkey from the old `deck` setting, plus "bazzite" with the real id) and the server pinned to an old id. The PC was still running the D:\sb-flow test build (0.3.0-beta.2-dev), which predates the beta.3 merge.
+- `config::fix_targets` (called from `merge_machines` on every announcement): kvm.json entries follow renamed ids, an id-less entry takes the id of the machine heard at its IP, names/addresses follow machines.json, one entry per id (an empty hotkey takes the duplicate's). Test `fix_targets_folds_old_deck_and_renames`.
+
+## 2026-12-11: local predicted pointer (worktree `wt-local-cursor`, uncommitted; Rust type-checked and tested, Swift not compiled, nothing run)
+- Why: with the PC driving the Mac, the pointer on the PC monitors waited for PC → TCP → `MovePacer` (2–8 ms) → HID → macOS → 4 ms timer → UDP → present: an estimated 10–25 ms, the lag users feel most.
+- Now (both ends new, overlay on, kvm.json `local_cursor` true by default): the viewer announces `X7`; the Mac sends cursor state v2 (kind `0x05`) with the number of `m` lines it had read, its pacer backlog, its gain and the display's place. The PC draws the pointer at report + backlog + its own later moves (clamped to the Mac's displays, one move at a time), on whichever viewer that lands; each `m` the PC writes pokes the viewers (1-byte localhost UDP) so they present at once (pointer-only presents still `DO_NOT_WAIT`). No change on the KVM wire: both ends count `m` lines per connection.
+- Stops (back to the Mac's reported position) when not driving the Mac, on the iPad / Universal Control or an iPad trip (`driven` flag), with an old Mac, or with `local_cursor` false. Shape and always-visible behaviour unchanged.
+- Measure: `bench.txt` adds a `cursor,` row per second: `time_ms,acked,lag_p50,p95,max` (ms from sending a move to the report that includes it = the lag prediction hides), `jump_p50,p95,max` (prediction error in points when a report lands; rubber-banding shows here), `corr0..3` (learned gain correction per speed bucket). Mac log: `display N: cursor state v2 (PC predicts the pointer)`.
+- Code: `windows/src/pointer.rs` (std only, 10 tests), `kvm/mod.rs` (`MOVES`, `PREDICT`, `predicted`, `cursor_report`, `cursor_bench`), `kvm/net.rs` (move log per connection, wakeups), `viewer.rs`; Mac `KVM/KVM.swift` (`PointerAck`, counting, pacer backlog), `Display/Cursor.swift` (`0x05`), `Display/Screen.swift` (`X` bit2), `KVM/WindowsMouse.swift` (scale).
+- Expected (estimate, unmeasured): the pointer on the PC monitors follows the hand within ~1–3 ms of the PC sending a move plus one present, instead of ~10–25 ms. Risk: if the Mac's points-per-count estimate is off (macOS linear scaling), small corrections until the learner settles.
+
 ## 2026-12-10: first real numbers (beta.4 on the Mac) and 0.3.0-beta.5
 - Mac log after the beta.4 update: `video: adapter 1000 Mbit/s, pacing at 950 Mbit/s`: the Mac is on a gigabit link now, so the 100 Mbit dongle notes are stale. `MaxFrameDelayCount` is rejected (-12900) on all displays, so `enc.delay0` does nothing.
 - Production encode p50 6.8-7.0 ms, p95 7.2-12.2 ms (display 1, ~29 fps). Capture lag p95 spikes (95-843 ms) seen right after the update restart and at session end; not yet seen during normal use.

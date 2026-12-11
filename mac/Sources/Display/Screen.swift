@@ -410,6 +410,7 @@ final class Screen: NSObject, SCStreamOutput, SCStreamDelegate {
     var forceRefresh = false // on q: next frame is an LTR refresh (the viewer asked `R`)
     var ltrOn = false // on q: this session encodes long-term references
     var hidden = false // on q: the PC viewer is minimized, so capture idles and nothing is encoded
+    var cursorV2 = false // on q: the viewer announced `X` bit 2
     var lastForced: UInt64 = 0
     var pts: CMTimeValue = 0
     // Pointer-based frame-rate cap and post-motion refinement (tick(), every 100 ms on q):
@@ -626,6 +627,12 @@ final class Screen: NSObject, SCStreamOutput, SCStreamDelegate {
                 }
                 if changed { log("display \(self.index + 1): FEC \(fec > 0 ? "1 parity per \(fec) chunks" : "off")") }
                 e.ltr = v & 2 != 0 && Self.ltrPref && !e.codec.isSoftware
+                let v2 = v & 4 != 0  // cursor state v2 for the PC's predicted pointer
+                if self.cursorV2 != v2 {
+                    self.cursorV2 = v2
+                    CursorFeed.shared.setV2(self, v2)
+                    log("display \(self.index + 1): cursor state \(v2 ? "v2 (PC predicts the pointer)" : "v1")")
+                }
             case "V":
                 guard m == "V0" || m == "V1", self.hidden != (m == "V0") else { return }
                 self.hidden = m == "V0"

@@ -10,6 +10,7 @@ mod config;
 mod cursor;
 mod kvm;
 mod loss;
+mod pointer;
 mod priority;
 mod probe;
 mod session;

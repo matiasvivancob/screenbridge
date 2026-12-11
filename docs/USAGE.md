@@ -98,7 +98,7 @@ driver must be installed and active.
 |---|---|
 | `%APPDATA%\ScreenBridge\config.json` | PC settings and this PC's id |
 | `%APPDATA%\ScreenBridge\discovered.json` | Macs heard on the network |
-| `%APPDATA%\ScreenBridge\kvm.json` | KVM settings (`ipad_side`, `ipad_screen`, `edge_continuity`, `ipad_without_edge`, `screen_change`, `poll_ms`, hotkey, keys, clipboard) |
+| `%APPDATA%\ScreenBridge\kvm.json` | KVM settings (`ipad_side`, `ipad_screen`, `edge_continuity`, `ipad_without_edge`, `screen_change`, `poll_ms`, `local_cursor`, hotkey, keys, clipboard) |
 | `%APPDATA%\ScreenBridge\kvm-state.json` | Last Mac display layout and iPad position, cached for the Layout tab |
 | Mac: `defaults read com.matiasvivancob.screenbridge allowedPCs` | PCs allowed on this Mac |
 | Mac: `defaults read com.matiasvivancob.screenbridge kvm.ipad` | Where the Mac thinks the iPad is (display id, edge, fraction) |

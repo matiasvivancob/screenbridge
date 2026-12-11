@@ -27,6 +27,7 @@ Paths relative to the repo root (`~/Github/screenbridge` on the Mac, `D:\Github\
 | `src/kvm.rs` | **Core.** Low-level mouse/keyboard hooks, park/delta, edge entry/return, `ipad_push` trip, media keys, clipboard, reconnect |
 | `src/viewer.rs` | Video window per Mac display, frame stats (writes `bench.csv` when `bench.txt` exists) |
 | `src/probe.rs` | Latency probe (`T` replies to the Mac's `0x03`) and the `video,` rows of `bench.csv`; shared with Linux |
+| `src/pointer.rs` | Local predicted pointer: cursor state v2 (kind `0x05`) parsing, move log, prediction/reconciliation, clamping, gain learning (std only; tests: `rustc --edition 2024 --test windows/src/pointer.rs`) |
 | `src/loss.rs` | Loss recovery: FEC parity (kind `0x04`) and LTR acks/refresh policy (`A`, `R`, `X`); shared with Linux; tests: `rustc --edition 2024 --test windows/src/loss.rs` |
 | `src/session.rs`, `src/video.rs` | Link/session handling and decode |
 | `src/config.rs`, `src/settings.rs`, `src/tray.rs` | Config dir, egui settings, tray |

@@ -28,6 +28,7 @@ use profile::*;
 pub use profile::mouse_profile;
 
 use crate::config::{self, Monitor};
+use crate::pointer;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
@@ -97,11 +98,14 @@ pub struct KvmCfg {
     pub screen_change: bool,
     /// Raw motion send interval while remote, ms (1 = 1000 Hz).
     pub poll_ms: u64,
+    /// While driving the Mac, the viewers draw the pointer where this PC's moves put it, before the Mac reports it
+    /// (needs a Mac that sends cursor state v2; older Macs keep the reported pointer). src/pointer.rs.
+    pub local_cursor: bool,
 }
 
 impl Default for KvmCfg {
     fn default() -> Self {
-        KvmCfg { host: "auto".into(), port: 47812, gain: 1.0, raw: true, clip: true, side: "bottom".into(), offset: None, mods: [0, 2, 1], hotkey: "Ctrl+Shift+Alt+Home".into(), machines: Vec::new(), deck: String::new(), deck_hotkey: String::new(), ipad_side: "bottom".into(), ipad_screen: None, edge_continuity: true, ipad_without_edge: false, screen_change: true, poll_ms: 1 }
+        KvmCfg { host: "auto".into(), port: 47812, gain: 1.0, raw: true, clip: true, side: "bottom".into(), offset: None, mods: [0, 2, 1], hotkey: "Ctrl+Shift+Alt+Home".into(), machines: Vec::new(), deck: String::new(), deck_hotkey: String::new(), ipad_side: "bottom".into(), ipad_screen: None, edge_continuity: true, ipad_without_edge: false, screen_change: true, poll_ms: 1, local_cursor: true }
     }
 }
 
@@ -494,8 +498,22 @@ static RAW_MODE: AtomicBool = AtomicBool::new(true);
 static GAIN_BITS: AtomicU64 = AtomicU64::new(0x3FF0_0000_0000_0000); // 1.0
 static POLL_MS: AtomicU64 = AtomicU64::new(1);
 static LAST_FLUSH_US: AtomicU64 = AtomicU64::new(0);
+static LOCAL_CURSOR: AtomicBool = AtomicBool::new(true);
+/// +1 each time STREAM gets a new connection; the sender restarts the move numbering when it sees a new one.
+static STREAM_GEN: AtomicU64 = AtomicU64::new(0);
+/// `m` lines written on the current connection (the Mac counts the ones it reads) and the pointer prediction.
+static MOVES: LazyLock<Mutex<pointer::MoveLog>> = LazyLock::new(|| Mutex::new(pointer::MoveLog::default()));
+static PREDICT: LazyLock<Mutex<pointer::Predictor>> = LazyLock::new(|| {
+    let mut p = pointer::Predictor::default();
+    p.rects = pointer::parse_geometry(&STATE.lock().unwrap().mac_geo);
+    Mutex::new(p)
+});
+/// UDP ports of the open viewers: poked after each move so they draw the predicted pointer at once.
+static WAKE_PORTS: Mutex<Vec<u16>> = Mutex::new(Vec::new());
+static WAKE_SOCK: OnceLock<Option<std::net::UdpSocket>> = OnceLock::new();
 
 fn sync_fast(c: &KvmCfg) {
+    LOCAL_CURSOR.store(c.local_cursor, SeqCst);
     RAW_MODE.store(c.raw, SeqCst);
     GAIN_BITS.store(c.gain.to_bits(), SeqCst);
     POLL_MS.store(c.poll_ms.clamp(1, 16), SeqCst);
@@ -704,6 +722,82 @@ pub fn shutdown() {
         std::thread::sleep(Duration::from_millis(150));
     }
     hide_cursor(false);
+}
+
+// ---------------------------------------------------------------- local predicted pointer
+
+/// kvm.json `local_cursor`: viewers announce cursor state v2 (`X` bit 2) only when on.
+pub fn local_cursor() -> bool {
+    LOCAL_CURSOR.load(SeqCst)
+}
+
+/// This PC drives the Mac now, so viewers may draw the predicted pointer.
+fn predicting() -> bool {
+    LOCAL_CURSOR.load(SeqCst) && REMOTE.load(SeqCst) && CONNECTED.load(SeqCst) && !DECK.load(SeqCst)
+}
+
+/// A cursor state v2 report from a viewer (any display).
+pub fn cursor_report(s: &pointer::StateV2) {
+    let mut p = PREDICT.lock().unwrap();
+    let log = MOVES.lock().unwrap();
+    p.observe(s, &log, Instant::now());
+}
+
+/// The predicted Mac pointer in Mac global points, or None (not driving the Mac, prediction off, no v2 reports).
+pub fn predicted() -> Option<(f64, f64)> {
+    if !predicting() {
+        return None;
+    }
+    let p = PREDICT.lock().unwrap();
+    let log = MOVES.lock().unwrap();
+    p.predict(&log, Instant::now())
+}
+
+/// A viewer listening on `port` opens (true) or closes.
+pub fn wake_on_move(port: u16, on: bool) {
+    let mut w = WAKE_PORTS.lock().unwrap();
+    w.retain(|&p| p != port);
+    if on {
+        w.push(port);
+    }
+}
+
+/// Sender thread, after an `m` line went out on connection `generation`.
+fn moved(dx: i32, dy: i32, generation: u64, seen: &mut u64) {
+    {
+        let mut log = MOVES.lock().unwrap();
+        if *seen != generation {
+            *seen = generation;
+            log.reset();
+        }
+        log.push(dx, dy, Instant::now());
+    }
+    if predicting()
+        && let Some(sock) = WAKE_SOCK.get_or_init(|| std::net::UdpSocket::bind(("127.0.0.1", 0)).ok())
+    {
+        for &port in WAKE_PORTS.lock().unwrap().iter() {
+            let _ = sock.send_to(&[0], ("127.0.0.1", port));
+        }
+    }
+}
+
+/// Once a second with bench.txt: `cursor,time_ms,acked,lag_p50_ms,lag_p95_ms,lag_max_ms,jump_p50_pt,jump_p95_pt,
+/// jump_max_pt,corr0,corr1,corr2,corr3`. lag = move sent → the Mac's report that includes it (the pointer lag
+/// without prediction); jump = how far the prediction was off when that report came.
+fn cursor_bench() {
+    let (mut st, corr) = {
+        let mut p = PREDICT.lock().unwrap();
+        (std::mem::take(&mut p.stats), p.corr)
+    };
+    if st.lags.is_empty() && st.jumps.is_empty() || !config::dir().join("bench.txt").exists() {
+        return;
+    }
+    let n = st.lags.len();
+    let (l50, l95, lmax) = pointer::percentiles(&mut st.lags);
+    let (j50, j95, jmax) = pointer::percentiles(&mut st.jumps);
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path("bench.csv")) {
+        let _ = writeln!(f, "cursor,{},{n},{l50:.2},{l95:.2},{lmax:.2},{j50:.2},{j95:.2},{jmax:.2},{:.3},{:.3},{:.3},{:.3}", now_ms(), corr[0], corr[1], corr[2], corr[3]);
+    }
 }
 
 // ---------------------------------------------------------------- keys
