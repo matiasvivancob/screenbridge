@@ -298,6 +298,14 @@ pub fn merge_machines(m: &mut Vec<Machine>) -> bool {
     true
 }
 
+/// machines.json without the entries a newer id of the same machine replaced (for lists; the tray merges the file).
+pub fn current_machines() -> Vec<Machine> {
+    let mut m = load_machines();
+    let gone = replaced(&m);
+    m.retain(|x| !gone.iter().any(|(old, _)| *old == x.id));
+    m
+}
+
 /// (old id, the id that replaced it), for `merge_machines`.
 fn replaced(m: &[Machine]) -> Vec<(String, String)> {
     m.iter()
