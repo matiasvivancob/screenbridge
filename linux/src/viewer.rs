@@ -59,6 +59,36 @@ impl Handle {
 pub enum Msg {
     Open(Spec, UdpSocket, mpsc::Sender<usize>),
     Close(usize),
+    Ask(String, String, Box<dyn FnOnce(bool) + Send>),
+}
+
+/// Asks the person at this machine a yes/no question in a dialog (Allow / Don't allow); `done` gets the answer, on the
+/// main thread. No answer (closed, no screen) is no.
+pub fn ask(title: &str, text: &str, done: Box<dyn FnOnce(bool) + Send>) {
+    post(Msg::Ask(title.into(), text.into(), done));
+}
+
+fn show_question(title: &str, text: &str) -> bool {
+    let (title, text) = (CString::new(title).unwrap_or_default(), CString::new(text).unwrap_or_default());
+    let buttons = [
+        SDL_MessageBoxButtonData { flags: SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT | SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT, buttonID: 0, text: c"Don't allow".as_ptr() },
+        SDL_MessageBoxButtonData { flags: SDL_MessageBoxButtonFlags::default(), buttonID: 1, text: c"Allow".as_ptr() },
+    ];
+    let data = SDL_MessageBoxData {
+        flags: SDL_MESSAGEBOX_WARNING,
+        window: null_mut(),
+        title: title.as_ptr(),
+        message: text.as_ptr(),
+        numbuttons: buttons.len() as _,
+        buttons: buttons.as_ptr(),
+        colorScheme: null(),
+    };
+    let mut pressed = 0;
+    if !unsafe { SDL_ShowMessageBox(&data, &mut pressed) } {
+        println!("dialog failed: {}", sdl_error());
+        return false;
+    }
+    pressed == 1
 }
 
 /// The Mac's experimental settings as back-channel messages (config.json `experimental`), set by the session and sent
@@ -388,6 +418,7 @@ pub fn run(msgs: mpsc::Receiver<Msg>, until_closed: bool) {
                     }
                 }
                 Msg::Close(id) => views.retain(|_, v| v.id != id),
+                Msg::Ask(title, text, done) => done(show_question(&title, &text)),
             }
         }
         for v in views.values_mut() {

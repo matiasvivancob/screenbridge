@@ -84,6 +84,7 @@ final class Viewer {
     private func parse(_ c: NWConnection) -> Bool {
         while data.count >= 4 {
             let n = data.prefix(4).reduce(0) { $0 << 8 | Int($1) }
+            if n == 0xFFFF_FFFF { ended(c, "another computer has that screen now"); return true }  // linux/src/share.rs REPLACED
             guard n > 0, n < 1 << 24 else { return false }
             guard data.count >= 4 + n else { break }
             let unit = Data(data.prefix(4 + n))  // with its length, as VideoToolbox wants it

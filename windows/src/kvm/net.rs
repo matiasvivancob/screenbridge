@@ -1,14 +1,10 @@
 use super::*;
 use std::fmt::Write as _;
 
-pub(super) fn resolve_host(host: &str) -> String {
-    if host != "auto" {
-        return host.to_string();
-    }
-    let want = config::Config::load().mac_name;
-    let macs = config::load_discovered();
-    let m = macs.iter().filter(|m| want.is_empty() || m.name == want).max_by_key(|m| m.last_seen).or_else(|| macs.iter().max_by_key(|m| m.last_seen));
-    m.and_then(|m| m.address.rsplit_once(':').map(|(ip, _)| ip.to_string())).unwrap_or_else(|| host.to_string())
+/// The Mac whose display link is approved right now (session.rs), or None: the keyboard, mouse and clipboard go
+/// only there, so they can never reach a different Mac from the one on screen.
+pub(super) fn linked_mac() -> Option<std::net::IpAddr> {
+    *crate::session::LINKED.lock().unwrap()
 }
 
 pub(super) fn reader() {
@@ -22,13 +18,17 @@ pub(super) fn reader() {
             std::thread::sleep(Duration::from_millis(100)); // sharing with a Linux machine: no link to the Mac
             continue;
         }
+        if !deck && linked_mac().is_none() {
+            std::thread::sleep(Duration::from_millis(200)); // the Mac's screens aren't linked (yet)
+            continue;
+        }
         notify();
         let (host, port) = {
             let c = cfg();
             if deck {
                 c.machines.get(TARGET.load(SeqCst)).map(target_addr).unwrap_or_default()
             } else {
-                (resolve_host(&c.host), c.port)
+                (linked_mac().map(|ip| ip.to_string()).unwrap_or_default(), c.port)
             }
         };
         let s = match (host.as_str(), port).to_socket_addrs().ok().and_then(|mut a| a.next()) {
@@ -188,7 +188,8 @@ pub(super) fn sender(rx: Receiver<KvmEvent>) {
         format_event(&ev, &mut line);
         let mut w = &*s;
         if let Err(e) = w.write_all(line.as_bytes()) {
-            klog(&format!("write {:?} failed: {e}", line.trim_end()));
+            // Never the payload: a `t` line is the whole clipboard.
+            klog(&format!("write {:?} ({} bytes) failed: {e}", line.split(' ').next().unwrap_or("").trim_end(), line.len()));
             let _ = s.shutdown(Shutdown::Both);
         } else {
             bench_send(line.len(), motion);
@@ -266,6 +267,13 @@ pub(super) fn flusher() {
                 post_hook(WM_REHOOK, 0);
             }
             desk = d;
+            // The display link moved to another Mac or ended: the keyboard and mouse follow it.
+            if CONNECTED.load(SeqCst) && !DECK.load(SeqCst) {
+                let peer = STREAM.lock().unwrap().as_ref().and_then(|s| s.peer_addr().ok()).map(|a| a.ip());
+                if peer.is_some() && peer != linked_mac() {
+                    reconnect("the screens are linked to another Mac now, or to none");
+                }
+            }
         }
         if DECK_WAIT.load(SeqCst) && now_ms().saturating_sub(LAST_RX.load(SeqCst)) > 6000 {
             // no answer (busy with another computer)

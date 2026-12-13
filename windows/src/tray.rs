@@ -224,15 +224,20 @@ fn start_sharing() {
                 cursors: Default::default(),
             };
             let (tx, _closed) = std::sync::mpsc::channel();
+            // The keyboard and mouse go there once its picture shows (not onto a screen that stays black).
+            *crate::viewer::ON_FIRST_PICTURE.lock().unwrap() = Some(Box::new(crate::kvm::go_client));
             if let Ok(h) = crate::viewer::open_tcp(spec, std::net::SocketAddr::new(ip, m.screen), cfg.blank_screen.contains(&m.id), tx) {
                 *LINUX_VIEW.lock().unwrap() = Some((h, m.name.clone()));
+                return;
             }
+            crate::viewer::ON_FIRST_PICTURE.lock().unwrap().take();
         }
     }
-    crate::kvm::go_client();
+    crate::kvm::go_client(); // it offers no screen (or the viewer couldn't open): the hotkey and keys only
 }
 
 fn close_linux_view() {
+    crate::viewer::ON_FIRST_PICTURE.lock().unwrap().take();
     if let Some((h, _)) = LINUX_VIEW.lock().unwrap().take() {
         h.close();
     }

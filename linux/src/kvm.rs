@@ -1,8 +1,9 @@
 //! Keyboard and mouse from another computer, played through a virtual device (/dev/uinput). Same line protocol as the
 //! Mac's (spec: mac/Sources/KVM/KVM.swift), plus `W v h`: wheel in 1/120 notches.
-//! Who may connect (here and in share.rs), kept in ~/.config/ScreenBridge/kvm.json: the seat, the first computer whose
-//! first line is `i <id>` (trust on first use; delete "seat" and restart to pick another), and any IP in "hosts", for
-//! senders without an id: {"seat": "<id>", "hosts": ["192.168.1.39"]}
+//! Who may connect (here and in share.rs), kept in ~/.config/ScreenBridge/kvm.json: the seat, a computer whose first
+//! line is `i <id>` and that someone at this machine allowed in a dialog (an unknown id is refused and the dialog asks;
+//! allowing another computer makes it the seat instead), and any IP in "hosts", for senders without an id:
+//! {"seat": "<id>", "hosts": ["192.168.1.39"]}
 //! Not done: edges (x), clipboard (t), layout (c, La, g), mouse profile (P), iPad (E).
 
 use std::collections::BTreeSet;
@@ -11,8 +12,9 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, TcpListener, TcpStream, UdpSocket};
 use std::os::fd::AsRawFd;
+use std::collections::HashMap;
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const PORT: u16 = 47812;
 pub const LEASE: Duration = Duration::from_secs(3); // no data for this long: everything is released
@@ -142,22 +144,56 @@ struct Trust {
 }
 
 static TRUST: Mutex<Option<Trust>> = Mutex::new(None);
+/// Ids the dialog asked about, and when: an id isn't asked about again for `ASK_AGAIN` (its computer keeps retrying).
+static ASKED: Mutex<Option<HashMap<String, Instant>>> = Mutex::new(None);
+const ASK_AGAIN: Duration = Duration::from_secs(300);
 
-/// Whether a connection from `ip` whose first line is `first` may drive or watch this machine.
+/// Whether a connection from `ip` whose first line is `first` may drive or watch this machine. An id that isn't the
+/// seat is refused, and the person at this machine is asked whether to allow it (the computer's next try gets in).
 pub fn allowed(ip: IpAddr, first: &str) -> bool {
     let mut t = TRUST.lock().unwrap();
     let Some(t) = t.as_mut() else { return false };
     let id = first.strip_prefix("i ").filter(|id| (1..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'));
-    if let Some(id) = id
-        && t.seat.is_empty()
+    if id.is_some_and(|id| id == t.seat) || t.hosts.contains(&ip) {
+        return true;
+    }
+    if let Some(id) = id {
+        ask(ip, id);
+    }
+    false
+}
+
+/// Shows "allow this computer?" on this machine's screen, at most once per id every `ASK_AGAIN`.
+fn ask(ip: IpAddr, id: &str) {
     {
-        t.seat = id.into();
+        let mut asked = ASKED.lock().unwrap();
+        let asked = asked.get_or_insert_default();
+        asked.retain(|_, t| t.elapsed() < ASK_AGAIN);
+        if asked.contains_key(id) {
+            return;
+        }
+        asked.insert(id.to_string(), Instant::now());
+    }
+    println!("kvm: {ip} ({id}) isn't allowed yet: asking on this screen");
+    let replaces = TRUST.lock().unwrap().as_ref().is_some_and(|t| !t.seat.is_empty());
+    let text = format!(
+        "The computer at {ip} wants to use this machine's keyboard and mouse and see its screen through ScreenBridge.\n\nAllow it only if it is yours.{}",
+        if replaces { " It replaces the computer allowed before." } else { "" }
+    );
+    let id = id.to_string();
+    crate::viewer::ask("Allow a computer to control this machine?", &text, Box::new(move |yes| {
+        if !yes {
+            return println!("kvm: {ip} ({id}) not allowed");
+        }
+        let mut t = TRUST.lock().unwrap();
+        let Some(t) = t.as_mut() else { return };
+        t.seat = id.clone();
         match std::fs::write(crate::config::dir().join("kvm.json"), serde_json::to_string_pretty(t).unwrap()) {
-            Ok(()) => println!("kvm: {ip} ({id}) is the seat now"),
+            Ok(()) => println!("kvm: {ip} ({id}) allowed here; it is the seat now"),
             Err(e) => println!("kvm: kvm.json: {e}"),
         }
-    }
-    id.is_some_and(|id| id == t.seat) || t.hosts.contains(&ip)
+        ASKED.lock().unwrap().get_or_insert_default().remove(&id);
+    }));
 }
 
 /// A connection's first line, without the newline. Reads byte by byte so nothing after it is taken from the socket.

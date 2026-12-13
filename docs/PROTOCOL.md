@@ -23,9 +23,10 @@ Linux machines (Steam Deck, Zorin) announce themselves the same way, with their 
 `input` is the KVM port (keyboard and mouse), `screen` the extra-monitor stream (TCP, H.264).
 
 ### Who may connect to a Linux machine
-A sender may start its KVM or screen connection with `i <id>` (1–64 letters, digits or `-`). The first id a Linux
-machine hears becomes its **seat** and is saved in `kvm.json`; other ids are refused until `"seat"` is deleted and
-the app restarted. Senders without an id are accepted only from an IP in `kvm.json`'s `"hosts"`.
+A sender may start its KVM or screen connection with `i <id>` (1–64 letters, digits or `-`). Only the **seat** (saved
+in `kvm.json`) gets in. Any other id is refused, and the Linux machine asks the person at it, in a dialog, whether to
+allow that computer (at most once per id every 5 minutes); allowing it makes it the seat, and its next try gets in.
+Senders without an id are accepted only from an IP in `kvm.json`'s `"hosts"`.
 
 ## Control (TCP 47800 on the Mac)
 One JSON object per line, UTF-8, at most 1 MiB per line. The PC connects once and **keeps the link up** with
@@ -53,6 +54,7 @@ replaces the first only after the Mac has approved it.
 | `{"type":"error","message":"..."}` | something failed (permission missing, capture or encoder failed); shown to the user |
 | `{"type":"pong"}` | answer to every `ping` |
 | `{"type":"bye"}` | the Mac user disconnected; the PC must not reconnect by itself |
+| `{"type":"replaced","by":"name"}` | another approved computer (`by`) took the Mac's displays over; the PC must not reconnect by itself (it would take them back, and so on) |
 
 ### Rules
 - The first `hello` from an unknown `pc_id` shows an Allow/Deny alert on the Mac. Allowed ids are remembered; removing one
@@ -60,7 +62,7 @@ replaces the first only after the Mac has approved it.
   can impersonate that PC.
 - A connection that has not said `hello` within 10 seconds is dropped, so it can't tie up the Mac.
 - The Mac drops the PC if it hears nothing for 6 seconds; the PC drops the Mac after 8 seconds without any message.
-  The PC then reconnects every few seconds and restores the displays that were on, unless the Mac said `bye` or the user disconnected.
+  The PC then reconnects every few seconds and restores the displays that were on, unless the Mac said `bye` or `replaced`, or the user disconnected.
 - A display's identity on the Mac is its serial: FNV-1a of the PC monitor's `key` (stable device path, sent in `layout`/`add` with `label`, the EDID model name), product 0x1000. So each physical monitor keeps its arrangement whatever slot it uses. A PC that sends no `key` gets the old slot-based identity.
 
 ## Video (UDP)
@@ -308,7 +310,7 @@ ignores bit2 and keeps sending `0x02`: nothing changes.
 ## KVM (TCP 47812 on the Mac)
 
 The full, current list is the header comment of `mac/Sources/KVM/KVM.swift`. One `\n`-terminated line per message.
-The Mac accepts connections only from its configured PC address (`kvm.pcAddress`) or the PC its display link has approved. Fractions are of the bounding box of all Mac displays.
+The Mac accepts connections only from the PC its display link has approved, and closes that connection when the display link ends (disconnected, replaced, or the PC removed from the menu). The PC connects only to the Mac its display link is approved by, and reconnects when that changes, so input and clipboard always go to the Mac on screen. Fractions are of the bounding box of all Mac displays.
 
 | PC → Mac | Meaning |
 |---|---|
@@ -335,4 +337,4 @@ The Mac accepts connections only from its configured PC address (`kvm.pcAddress`
 
 **PC to Linux** (`windows/src/kvm/net.rs` → `linux/src/kvm.rs`, the same port): the PC closes its Mac connection, connects to `deck`, sends `h` first and enters (`e 0.5`) when it is answered; it sends only `h`, `r`, `l`, `e 0.5` and raw input. `l` ends the session and the PC goes back to the Mac connection.
 
-**Extra monitor** (TCP 47813 on the Linux machine, same `hosts`): the Mac connects, sends `s <width> <height> <points>` (wanted pixels and the width in points, which sets the scale; optional), then a line every second (3 s of silence ends it); it receives H.264 NAL units, each behind a 4-byte big-endian length, one NAL unit per picture (plus SPS/PPS).
+**Extra monitor** (TCP 47813 on the Linux machine, same `hosts`): the Mac connects, sends `s <width> <height> <points>` (wanted pixels and the width in points, which sets the scale; optional), then a line every second (3 s of silence ends it); it receives H.264 NAL units, each behind a 4-byte big-endian length, one NAL unit per picture (plus SPS/PPS). The newest viewer wins; a viewer that lost the screen to another computer and connects again within 10 s gets `FF FF FF FF` instead of a stream, once, and must not reconnect by itself.

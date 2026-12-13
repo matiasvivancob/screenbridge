@@ -27,8 +27,10 @@ final class Agent {
     private var session: Session?
     private let ipLock = NSLock()
     private var _pcIP: String?
-    /// IP of the approved PC (any thread): the KVM accepts it too.
+    /// IP of the approved PC (any thread): the only one the KVM accepts.
     var activePCIP: String? { ipLock.withLock { _pcIP } }
+    /// The approved PC's link ended (disconnected, replaced, removed): the KVM drops its connection too.
+    var onPCGone: (() -> Void)?
 
     func displayID(forIndex i: Int) -> CGDirectDisplayID? { session?.screens[i]?.display.displayID }
     private var cursorShape: CursorShape?
@@ -165,7 +167,10 @@ final class Agent {
 
     /// `s` has been approved: it replaces the previously active PC, if any.
     fileprivate func activate(_ s: Session) {
-        if let old = session, old !== s { old.end(reason: "Another PC connected", tellPC: false) }
+        if let old = session, old !== s {
+            old.send(["type": "replaced", "by": s.pcName])  // so it stays off instead of reconnecting and taking it back
+            old.end(reason: "\(s.pcName) took over", tellPC: false)
+        }
         session = s
         ipLock.withLock { _pcIP = s.ip }
         updateCursorWatcher()
@@ -192,6 +197,7 @@ final class Agent {
         if session === s {
             session = nil
             ipLock.withLock { _pcIP = nil }
+            onPCGone?()
             Exp.clear() // the PC's experimental values last for its link only
             updateCursorWatcher()
             updateAwake()

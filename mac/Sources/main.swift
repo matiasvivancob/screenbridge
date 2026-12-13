@@ -28,6 +28,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         agent.start()
         kvm.displayFor = { [weak self] in self?.agent.displayID(forIndex: $0) }
         kvm.approvedIP = { [weak self] in self?.agent.activePCIP }
+        agent.onPCGone = { [weak self] in self?.kvm.dropPC() }
         kvm.onRestart = { Self.relaunch() }
         kvm.start()
         pointer.start()

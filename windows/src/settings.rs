@@ -948,9 +948,8 @@ impl Settings {
     fn layout(&mut self, ui: &mut egui::Ui) {
         ui.label("Push the pointer through the linked edge to move to the Mac while sharing (Home tab). Don't run KvmBridge at the same time.");
         ui.horizontal(|ui| {
-            ui.label("Mac address");
-            ui.text_edit_singleline(&mut self.kvm.host);
-            ui.label("Port");
+            // The keyboard and mouse always go to the Mac whose screens are linked (no address of their own).
+            ui.label("Keyboard/mouse port on the Mac");
             ui.add(egui::DragValue::new(&mut self.kvm.port));
         });
         ui.horizontal(|ui| {

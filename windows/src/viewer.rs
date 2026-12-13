@@ -100,6 +100,10 @@ pub fn open(spec: Spec, closed: mpsc::Sender<usize>) -> std::io::Result<Handle> 
 
 /// A Linux machine's extra monitor (linux/src/share.rs): H.264 over TCP from `addr`, sized to this window's monitor.
 /// `blank`: that machine's own screens go off while it shows here.
+/// Runs once, when a Linux screen's viewer (open_tcp) draws its first picture: tray.rs moves the keyboard and mouse
+/// there only then, never onto a screen that isn't showing.
+pub static ON_FIRST_PICTURE: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> = std::sync::Mutex::new(None);
+
 pub fn open_tcp(spec: Spec, addr: SocketAddr, blank: bool, closed: mpsc::Sender<usize>) -> std::io::Result<Handle> {
     window(spec, Source::Tcp(addr, blank), closed)
 }
@@ -956,6 +960,7 @@ fn receive_tcp(addr: SocketAddr, blank: bool, hwnd: isize, title: String, size: 
         let mut tmp = vec![0u8; 1 << 16];
         let mut beat = Instant::now();
         let (mut frames, mut bytes, mut stat_t) = (0u32, 0usize, Instant::now());
+        let mut total = 0usize; // bytes received on this connection
         let why = 'conn: loop {
             if stop.load(Ordering::Relaxed) {
                 break "closed".to_string();
@@ -971,12 +976,16 @@ fn receive_tcp(addr: SocketAddr, blank: bool, hwnd: isize, title: String, size: 
                 Ok(n) => {
                     data.extend_from_slice(&tmp[..n]);
                     bytes += n;
+                    total += n;
                 }
                 Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
                 Err(e) => break e.to_string(),
             }
             let mut at = 0;
             while data.len() - at >= 4 {
+                if at == 0 && total == data.len() && data.starts_with(&[0xFF; 4]) {
+                    break 'conn REPLACED.into(); // linux/src/share.rs: another computer has this screen now
+                }
                 let n = u32::from_be_bytes([data[at], data[at + 1], data[at + 2], data[at + 3]]) as usize;
                 if n == 0 || n >= 1 << 24 {
                     break 'conn "not a ScreenBridge stream".into();
@@ -1012,6 +1021,9 @@ fn receive_tcp(addr: SocketAddr, blank: bool, hwnd: isize, title: String, size: 
                                 dec = None; // tied to the old device; the next keyframe brings it back
                             }
                             last = Some(pic);
+                            if let Some(f) = ON_FIRST_PICTURE.lock().unwrap().take() {
+                                f();
+                            }
                             frames += 1;
                         }
                     }
@@ -1036,12 +1048,22 @@ fn receive_tcp(addr: SocketAddr, blank: bool, hwnd: isize, title: String, size: 
             }
         };
         let _ = s.shutdown(std::net::Shutdown::Both);
+        if why == REPLACED {
+            // Reconnecting would take the screen back from the other computer, which would take it back again.
+            set_title("another computer is showing this screen now. Start sharing again to take it back");
+            while !stop.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            return;
+        }
         if !stop.load(Ordering::Relaxed) {
             set_title(&format!("disconnected ({why}). Reconnecting…"));
             std::thread::sleep(Duration::from_secs(1));
         }
     }
 }
+
+const REPLACED: &str = "replaced";
 
 unsafe fn set_fullscreen(hwnd: HWND, st: &State, on: bool) {
     unsafe {

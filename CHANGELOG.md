@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.3.0-beta.9 (2026-12-13): fixes from the security and robustness audit
+
+- The PC's keyboard, mouse and clipboard go only to the Mac its screens are linked to, and follow that link when it
+  moves or ends. The Mac's KVM accepts only that PC (no hardcoded fallback address) and drops it with the display link,
+  including when the PC is removed from the menu.
+- A computer that takes the Mac's displays, or a Linux machine's screen, over tells the previous one, which then stays
+  off instead of reconnecting and taking it back (the "competing viewers" loop).
+- A Linux machine asks in a dialog before a new computer may use its keyboard, mouse and screen; it no longer trusts the
+  first one that connects. Computers already allowed keep working.
+- Sharing with a Linux machine moves the keyboard and mouse there only once its picture shows.
+- Linux machines are matched by id only: a reused IP or a shared name no longer moves the client choice, "screen off"
+  or a hotkey to another machine.
+- `kvm.log` no longer records clipboard contents when a send fails (only the message type, its size and the error).
+- Settings → Layout: the "Mac address" field is gone (the keyboard and mouse follow the linked screens).
+
 ## Unreleased (branches `unified` + `kvm-pc`)
 
 - **KVM:** the PC's mouse, keyboard, media keys and clipboard drive the Mac over TCP 47812 (replaces Synergy/KvmBridge),

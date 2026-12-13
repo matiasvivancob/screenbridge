@@ -2,15 +2,21 @@
 //! long as it keeps sending anything (at least every 3 s), first `s width height points [blank]` of its screen (blank 1:
 //! this machine's own screens go off while it shows, and come back after it, or at the next start after a crash) (after `i <id>`, if it sends one). Stream: NAL units behind a 4-byte big-endian length, each
 //! picture one NAL unit. share.py makes the monitor and the video, so GStreamer stays out of this build.
+//! The newest viewer wins. A viewer that lost the screen to another computer and comes back within `REPLACED_FOR`
+//! gets [`REPLACED`] instead of a stream, once, so it stops instead of taking the screen back (and so on, forever).
 
-use std::io::{self, Read};
-use std::net::{TcpListener, TcpStream};
+use std::io::{self, Read, Write};
+use std::net::{IpAddr, TcpListener, TcpStream};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 pub const PORT: u16 = 47813;
 const KBPS: u32 = 20000;
+/// In place of the first length: "another computer took this screen, don't reconnect" (never a real length: < 2^24).
+pub const REPLACED: [u8; 4] = [0xFF; 4];
+const REPLACED_FOR: Duration = Duration::from_secs(10);
 
 pub fn start() {
     std::thread::spawn(|| {
@@ -24,12 +30,21 @@ fn serve() -> io::Result<()> {
     let l = TcpListener::bind(("0.0.0.0", PORT))?;
     println!("share: listening on {PORT}");
     restore();
-    let current: Arc<Mutex<Option<Child>>> = Arc::default();
+    // The running share and the address it shows on.
+    let current: Arc<Mutex<Option<(Child, IpAddr)>>> = Arc::default();
+    let mut displaced: Vec<(IpAddr, Instant)> = Vec::new();
     loop {
         let Ok((s, from)) = l.accept() else { continue };
         let mut first = crate::kvm::first_line(&s).unwrap_or_default();
         if !crate::kvm::allowed(from.ip(), &first) {
             println!("share: refused {}", from.ip());
+            continue;
+        }
+        displaced.retain(|(_, t)| t.elapsed() < REPLACED_FOR);
+        if let Some(i) = displaced.iter().position(|(ip, _)| *ip == from.ip()) {
+            displaced.remove(i);
+            let _ = (&s).write_all(&REPLACED);
+            println!("share: told {} that another computer has the screen now", from.ip());
             continue;
         }
         if first.starts_with("i ") {
@@ -44,8 +59,11 @@ fn serve() -> io::Result<()> {
         };
         println!("share: showing on {}", id.ip());
         let pid = child.id();
-        if let Some(old) = current.lock().unwrap().replace(child) {
+        if let Some((old, ip)) = current.lock().unwrap().replace((child, id.ip())) {
             end(old); // the newest viewer wins
+            if ip != id.ip() {
+                displaced.push((ip, Instant::now()));
+            }
         }
         let current = current.clone();
         std::thread::spawn(move || {
@@ -57,13 +75,13 @@ fn serve() -> io::Result<()> {
                     Err(e) => break e.to_string(),
                 }
                 // share.py ended by itself (refused, or stopped on this screen)
-                if current.lock().unwrap().as_mut().is_none_or(|c| c.id() != pid || c.try_wait().is_ok_and(|e| e.is_some())) {
+                if current.lock().unwrap().as_mut().is_none_or(|(c, _)| c.id() != pid || c.try_wait().is_ok_and(|e| e.is_some())) {
                     break "ended here".into();
                 }
             };
             let _ = s.shutdown(std::net::Shutdown::Both);
-            let old = current.lock().unwrap().take_if(|c| c.id() == pid);
-            if let Some(c) = old {
+            let old = current.lock().unwrap().take_if(|(c, _)| c.id() == pid);
+            if let Some((c, _)) = old {
                 end(c);
                 restore();
             }

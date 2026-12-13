@@ -2,7 +2,8 @@
 // The PC owns crossing: it sends "e <f>" when its cursor enters the Mac and then streams input,
 // which goes to the root HID helper so Universal Control can carry it on to the iPad.
 //
-// TCP line protocol on port 47812, from the configured PC address only:
+// TCP line protocol on port 47812, only from the PC whose display link the Mac has approved (Display/Agent.swift);
+// when that link ends or the PC is removed, its keyboard/mouse connection is closed too:
 //   PC -> Mac  m dx dy | b n 0|1 | w v h | k usage 0|1 | C usage 0|1 | r   input (only during a session)
 //              P <json> cached Windows mouse profile (speed, precision, x/y curves, raw, gain, stats)
 //              e <f> [display x y]   session start, PC cursor crossed at fraction f of the linked Mac edge; with
@@ -41,12 +42,9 @@ final class KVM {
 
     var onChange: (() -> Void)?
     private(set) var connected = false
-    /// IP of the PC the display agent has approved; accepted as well as `pcAddress`. Called on the socket thread.
+    /// IP of the PC the display agent has approved, nil while none is linked: the only address accepted.
+    /// Called on the socket thread.
     var approvedIP: (() -> String?)?
-    var pcAddress: String {
-        get { UserDefaults.standard.string(forKey: "kvm.pcAddress") ?? "192.168.1.97" }
-        set { UserDefaults.standard.set(newValue, forKey: "kvm.pcAddress") }
-    }
 
     // Shared with the socket thread.
     private let lock = NSLock()
@@ -120,7 +118,7 @@ final class KVM {
             let c = withUnsafeMutablePointer(to: &pa) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { accept(lfd, $0, &pl) } }
             if c < 0 { continue }
             var allowed = in_addr()
-            let ok = [pcAddress, approvedIP?()].compactMap { $0 }.contains { inet_pton(AF_INET, $0, &allowed) == 1 && pa.sin_addr.s_addr == allowed.s_addr }
+            let ok = approvedIP?().map { inet_pton(AF_INET, $0, &allowed) == 1 && pa.sin_addr.s_addr == allowed.s_addr } ?? false
             if !ok {
                 close(c)
                 continue
@@ -210,6 +208,11 @@ final class KVM {
             line.removeFirst(start)
             if line.count > 11_000_100 { return }  // clipboard lines are capped well below this
         }
+    }
+
+    /// The approved PC's display link ended (or it was removed): its keyboard/mouse connection goes too.
+    func dropPC() {
+        wq.async { if self.fd >= 0 { shutdown(self.fd, SHUT_RDWR) } }  // the reader then closes it and ends the session
     }
 
     func write(_ s: String) {

@@ -56,7 +56,7 @@ Paths relative to the repo root (`~/Github/screenbridge` on the Mac, `D:\Github\
 | `/var/run/screenbridge-hid.sock` | Helper socket |
 | `/Library/LaunchDaemons/com.matias.vhid-bridge.plist` | OLD daemon, **disabled**; holds port 47812 if re-enabled |
 | `/usr/local/libexec/vhid-bridge` | OLD daemon binary |
-| UserDefaults `kvm.ipad`, `kvm.pcAddress` | Saved iPad position, PC address (domain: the app's bundle id) |
+| UserDefaults `kvm.ipad` | Saved iPad position (domain: the app's bundle id); `kvm.pcAddress` is no longer read |
 | `%APPDATA%\screenbridge\kvm.json` | PC KVM config (side `right`, offset, clip, hotkey `Ctrl+Shift+Alt+Home`, `ipad_side`, `ipad_screen`) |
 | `%APPDATA%\screenbridge\kvm-state.json` | PC cache of `mac_geo` and `ipad` |
 | `%APPDATA%\screenbridge\config.json`, `discovered.json` | PC settings and discovered Macs |

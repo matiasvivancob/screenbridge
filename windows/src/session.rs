@@ -16,6 +16,10 @@ use std::time::{Duration, Instant, SystemTime};
 
 pub type Macs = Arc<Mutex<Vec<DiscoveredMac>>>;
 
+/// The Mac this link is approved by right now, None while not linked. The PC's keyboard and mouse go only to this
+/// address (kvm/net.rs), so video, input and clipboard always reach the same Mac.
+pub static LINKED: Mutex<Option<std::net::IpAddr>> = Mutex::new(None);
+
 /// Listens for Mac announcements forever; keeps `macs` and discovered.json current.
 pub fn discover(macs: Macs) {
     if std::env::var_os("SB_DISABLE_DISCOVERY").is_some() {
@@ -121,6 +125,8 @@ enum Outcome {
     Disconnected, // by the user, here or on the Mac: stay off until asked
     Quit,
     Denied,
+    /// Another computer took the Mac over: stay off, so the two don't keep taking it from each other.
+    Replaced,
     Lost(String),
 }
 
@@ -146,9 +152,11 @@ pub fn run(macs: Macs, cmds: Receiver<Command>, state: Shared, notify: impl Fn()
             continue;
         }
         set(&state, &notify, Status::Searching, false);
-        match link_once(&macs, &cmds, &state, &notify, &mut remembered, &cursors) {
+        let outcome = link_once(&macs, &cmds, &state, &notify, &mut remembered, &cursors);
+        *LINKED.lock().unwrap() = None;
+        match outcome {
             Outcome::Quit => return,
-            Outcome::Disconnected | Outcome::Denied => connect = false,
+            Outcome::Disconnected | Outcome::Denied | Outcome::Replaced => connect = false,
             Outcome::Lost(reason) => {
                 set(&state, &notify, Status::Retrying(reason), true);
                 let until = Instant::now() + Duration::from_secs(4);
@@ -214,7 +222,7 @@ fn link_once(macs: &Macs, cmds: &Receiver<Command>, state: &Shared, notify: &imp
     let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
     let _ = stream.set_nodelay(true);
     let Ok(mut out) = stream.try_clone() else { return Outcome::Lost("socket error".into()) };
-    let peer_ip: Option<std::net::IpAddr> = addr.rsplit_once(':').and_then(|(h, _)| h.parse().ok());
+    let peer_ip: Option<std::net::IpAddr> = stream.peer_addr().ok().map(|a| a.ip()).or_else(|| addr.rsplit_once(':').and_then(|(h, _)| h.parse().ok()));
     let mut lines = BufReader::new(stream);
     let mut pending: Vec<u8> = Vec::new(); // bytes of a line still being received
     let lost = || Outcome::Lost(format!("Lost the connection to {mac_name}"));
@@ -269,6 +277,7 @@ fn link_once(macs: &Macs, cmds: &Receiver<Command>, state: &Shared, notify: &imp
     }
 
     // ---- linked ----
+    *LINKED.lock().unwrap() = peer_ip;
     let mut viewers: HashMap<usize, (usize, viewer::Handle)> = HashMap::new(); // display id -> (token, window)
     let mut pending_add: HashMap<usize, Instant> = HashMap::new();
     let (closed_tx, closed_rx) = mpsc::channel::<usize>();
@@ -508,6 +517,11 @@ fn link_once(macs: &Macs, cmds: &Receiver<Command>, state: &Shared, notify: &imp
                 last_heard = Instant::now();
                 match v["type"].as_str() {
                 Some("bye") => break Outcome::Disconnected, // the Mac chose to disconnect: stay off until asked
+                Some("replaced") => {
+                    let by = v["by"].as_str().unwrap_or("another computer");
+                    balloon(state, notify, "ScreenBridge", &format!("{by} is using {mac_name} now. Start sharing again to take it back."));
+                    break Outcome::Replaced;
+                }
                 Some("toggle") => {
                     if let (Some(id), Some(on)) = (v["id"].as_u64(), v["on"].as_bool()) {
                         let id = id as usize;

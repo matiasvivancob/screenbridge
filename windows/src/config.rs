@@ -313,36 +313,21 @@ pub fn save_machines(m: &[Machine]) {
     let _ = std::fs::write(dir().join("machines.json"), serde_json::to_string_pretty(m).unwrap());
 }
 
-/// One machine per name or IP: an entry not heard for 30 s while another with its name or IP was is the same machine
-/// under an old id (a reinstall or a new config announces a new one). Drops those and moves settings that named the
-/// old id (client, screen off, kvm.json Machines) to the newer one. True if any went.
+/// Drops entries an announcement under a newer id with the same name replaced (an older version's id), so lists don't
+/// show the machine twice. Settings that named the old id (client, screen off, kvm.json Machines) are NOT moved to the
+/// new one: a name or IP can belong to a different machine (DHCP reuse), and only the id says which machine it is.
+/// kvm.json still gets names and addresses refreshed by id. True if any entry went.
 pub fn merge_machines(m: &mut Vec<Machine>) -> bool {
-    let renames = replaced(m);
-    m.retain(|x| !renames.iter().any(|(old, _)| *old == x.id));
-    if !renames.is_empty() {
-        let mut c = Config::load();
-        let before = c.clone();
-        for (old, new) in &renames {
-            if c.linux_client == *old {
-                c.linux_client = new.clone();
-            }
-            for id in c.blank_screen.iter_mut().filter(|id| *id == old) {
-                *id = new.clone();
-            }
-        }
-        c.blank_screen.dedup();
-        if c != before {
-            let _ = c.save();
-        }
-    }
+    let gone = replaced(m);
+    m.retain(|x| !gone.iter().any(|(old, _)| *old == x.id));
     let path = dir().join("kvm.json");
     if let Some(mut k) = std::fs::read_to_string(&path).ok().and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
         && let Some(list) = k["machines"].as_array_mut()
-        && fix_targets(list, m, &renames)
+        && fix_targets(list, m, &[])
     {
         let _ = std::fs::write(&path, serde_json::to_string_pretty(&k).unwrap());
     }
-    !renames.is_empty()
+    !gone.is_empty()
 }
 
 /// kvm.json `machines`: follow renamed ids, give an id-less entry (an old `deck` setting, kept by IP) the id of the
@@ -385,7 +370,7 @@ pub fn fix_targets(list: &mut Vec<serde_json::Value>, m: &[Machine], renames: &[
     *list != before
 }
 
-/// machines.json without the entries a newer id of the same machine replaced (for lists; the tray merges the file).
+/// machines.json without the entries a newer id under the same name replaced (for lists; the tray merges the file).
 pub fn current_machines() -> Vec<Machine> {
     let mut m = load_machines();
     let gone = replaced(&m);
@@ -397,7 +382,7 @@ pub fn current_machines() -> Vec<Machine> {
 fn replaced(m: &[Machine]) -> Vec<(String, String)> {
     m.iter()
         .filter_map(|x| {
-            let newer = m.iter().filter(|y| y.id != x.id && (y.name == x.name || y.ip == x.ip) && y.last_seen >= x.last_seen + 30);
+            let newer = m.iter().filter(|y| y.id != x.id && y.name == x.name && y.last_seen >= x.last_seen + 30);
             newer.max_by_key(|y| y.last_seen).map(|y| (x.id.clone(), y.id.clone()))
         })
         .collect()
@@ -547,6 +532,17 @@ mod tests {
     }
 
     #[test]
+    fn a_reused_ip_is_not_the_same_machine() {
+        let m = |id: &str, name: &str, ip: &str, last_seen| Machine { id: id.into(), name: name.into(), ip: ip.into(), input: 1, screen: 1, last_seen };
+        // The Deck went away and the server got its address: both stay, as two machines.
+        let list = vec![m("deck1", "Steam Deck", "192.168.1.110", 100), m("srv", "brellias-server", "192.168.1.110", 500)];
+        assert!(replaced(&list).is_empty());
+        // Same name, newer id (an older version's id): the old entry is hidden from lists.
+        let list = vec![m("old", "Steam Deck", "192.168.1.110", 100), m("new", "Steam Deck", "192.168.1.111", 500)];
+        assert_eq!(replaced(&list), vec![("old".to_string(), "new".to_string())]);
+    }
+
+    #[test]
     fn experimental_map() {
         let old: Config = serde_json::from_str("{}").unwrap();
         assert!(old.experimental.is_empty());
@@ -582,19 +578,19 @@ mod tests {
     }
 
     #[test]
-    fn one_machine_per_name_or_ip() {
+    fn one_machine_per_name() {
         let m = |id: &str, name: &str, ip: &str, last_seen| Machine { id: id.into(), name: name.into(), ip: ip.into(), input: 1, screen: 1, last_seen };
         let list = [
             m("old1", "Brellias-Server", "192.168.1.95", 100),
             m("deck", "Steam Deck", "192.168.1.110", 1000),
             m("old2", "Brellias-Server", "192.168.1.104", 500),
             m("new", "Brellias-Server", "192.168.1.104", 1000),
-            m("byip", "bazzite", "192.168.1.110", 900),
+            m("byip", "bazzite", "192.168.1.110", 900), // same IP, other name: another machine (DHCP reuse)
             m("twin", "Brellias-Server", "192.168.1.120", 990), // both on now: two machines with one name stay
         ];
         let r = replaced(&list);
         let to = |old: &str| r.iter().find(|(o, _)| o == old).map(|(_, n)| n.as_str());
-        assert_eq!((to("old1"), to("old2"), to("byip")), (Some("new"), Some("new"), Some("deck")));
+        assert_eq!((to("old1"), to("old2"), to("byip")), (Some("new"), Some("new"), None));
         assert_eq!((to("new"), to("deck"), to("twin")), (None, None, None));
     }
 }

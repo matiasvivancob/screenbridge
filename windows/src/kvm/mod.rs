@@ -682,7 +682,7 @@ fn reload(new: KvmCfg) {
     notify();
 }
 
-/// Start/Stop sharing. The Mac to drive is the one `resolve_host` picks (config `mac_name`).
+/// Start/Stop sharing. The Mac to drive is the one whose screens are linked (net::linked_mac).
 pub fn set_enabled(on: bool) {
     if !SHARING.swap(on, SeqCst) && !on {
         return;
