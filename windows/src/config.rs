@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 #[cfg(windows)]
 use windows::Win32::Foundation::{LPARAM, RECT};
 #[cfg(windows)]
@@ -178,9 +178,8 @@ impl Config {
     /// Loads the config, creating (and saving) defaults on first run.
     pub fn load() -> Config {
         let path = dir().join("config.json");
-        // trim_start_matches: a UTF-8 BOM (older Notepad, some scripts) must not make us discard the user's settings.
-        match std::fs::read_to_string(&path).ok().and_then(|s| serde_json::from_str::<Config>(s.trim_start_matches('\u{feff}')).ok()) {
-            Some(mut c) => {
+        match read_settings::<Config>(&path) {
+            Read::Good(mut c) => {
                 // Older configs name monitors `\\.\DISPLAYn`; switch them to the stable path while the names still match.
                 let monitors = monitors();
                 let mut migrated = false;
@@ -199,11 +198,12 @@ impl Config {
                 }
                 c
             }
-            None => {
+            Read::Missing => {
                 let c = Config::default();
                 let _ = c.save();
                 c
             }
+            Read::Unreadable => Config::default(),
         }
     }
 
@@ -214,9 +214,7 @@ impl Config {
     }
 
     pub fn save(&self) -> std::io::Result<()> {
-        let tmp = dir().join("config.json.tmp");
-        std::fs::write(&tmp, serde_json::to_string_pretty(self).unwrap())?;
-        std::fs::rename(tmp, dir().join("config.json")) // atomic, so a crash never leaves half a file
+        write_atomic(&dir().join("config.json"), &serde_json::to_string_pretty(self).unwrap())
     }
 }
 
@@ -287,7 +285,7 @@ pub fn load_discovered() -> Vec<DiscoveredMac> {
 }
 
 pub fn save_discovered(macs: &[DiscoveredMac]) {
-    let _ = std::fs::write(dir().join("discovered.json"), serde_json::to_string_pretty(macs).unwrap());
+    let _ = write_atomic(&dir().join("discovered.json"), &serde_json::to_string_pretty(macs).unwrap());
 }
 
 /// Linux machines (Steam Deck, ...) heard on the network ("target" announcements, docs/PROTOCOL.md), written by the
@@ -310,7 +308,7 @@ pub fn load_machines() -> Vec<Machine> {
 }
 
 pub fn save_machines(m: &[Machine]) {
-    let _ = std::fs::write(dir().join("machines.json"), serde_json::to_string_pretty(m).unwrap());
+    let _ = write_atomic(&dir().join("machines.json"), &serde_json::to_string_pretty(m).unwrap());
 }
 
 /// Drops entries an announcement under a newer id with the same name replaced (an older version's id), so lists don't
@@ -325,7 +323,7 @@ pub fn merge_machines(m: &mut Vec<Machine>) -> bool {
         && let Some(list) = k["machines"].as_array_mut()
         && fix_targets(list, m, &[])
     {
-        let _ = std::fs::write(&path, serde_json::to_string_pretty(&k).unwrap());
+        let _ = write_atomic(&path, &serde_json::to_string_pretty(&k).unwrap());
     }
     !gone.is_empty()
 }
@@ -508,9 +506,98 @@ fn random_id() -> String {
     format!("{:016x}{:016x}", a, h.finish())
 }
 
+/// What a settings file held.
+pub enum Read<T> {
+    Good(T),
+    /// No file, or nothing usable in it (then it is kept as `*.bad`): write the defaults.
+    Missing,
+    /// It is there but can't be opened now (locked by a backup or an antivirus): never replace it with defaults.
+    Unreadable,
+}
+
+/// Reads a JSON settings file. A value this version doesn't understand (an edit by hand, a newer version's file) goes
+/// back to its default by itself; the others stay, and the original is kept as `<name>.bad`.
+pub fn read_settings<T: Default + Serialize + serde::de::DeserializeOwned>(p: &Path) -> Read<T> {
+    let mut tries = 0;
+    let s = loop {
+        match std::fs::read_to_string(p) {
+            Ok(s) => break s,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Read::Missing,
+            Err(_) if tries < 5 => tries += 1,
+            Err(_) => return Read::Unreadable,
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    };
+    let s = s.trim_start_matches('\u{feff}'); // older Notepad and some scripts write a UTF-8 BOM
+    if let Ok(t) = serde_json::from_str(s) {
+        return Read::Good(t);
+    }
+    let _ = std::fs::copy(p, with_suffix(p, ".bad"));
+    let Ok(serde_json::Value::Object(old)) = serde_json::from_str(s) else { return Read::Missing };
+    let mut good = serde_json::to_value(T::default()).unwrap();
+    for (k, v) in old {
+        let mut with = good.clone();
+        with[&k] = v;
+        if T::deserialize(&with).is_ok() {
+            good = with;
+        }
+    }
+    serde_json::from_value(good).map_or(Read::Missing, Read::Good)
+}
+
+fn with_suffix(p: &Path, s: &str) -> PathBuf {
+    let mut n = p.as_os_str().to_owned();
+    n.push(s);
+    n.into()
+}
+
+/// Whole file or nothing, for readers in other processes too. The temporary name is per process: the tray and the
+/// settings window write the same files.
+pub fn write_atomic(p: &Path, s: &str) -> std::io::Result<()> {
+    let tmp = with_suffix(p, &format!(".{}.tmp", std::process::id()));
+    std::fs::write(&tmp, s)?;
+    std::fs::rename(&tmp, p).inspect_err(|_| _ = std::fs::remove_file(&tmp))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Serialize, Deserialize, Default, PartialEq, Debug)]
+    #[serde(default)]
+    struct Two {
+        id: String,
+        codec: Codec2,
+    }
+    #[derive(Serialize, Deserialize, Default, PartialEq, Debug)]
+    enum Codec2 {
+        #[default]
+        H264,
+        Hevc,
+    }
+
+    #[test]
+    fn settings_survive_bad_files() {
+        let d = std::env::temp_dir().join(format!("sb-config-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let p = d.join("c.json");
+        assert!(matches!(read_settings::<Two>(&p), Read::Missing));
+        write_atomic(&p, "\u{feff}{\"id\":\"a\",\"codec\":\"Hevc\"}").unwrap();
+        assert!(matches!(read_settings::<Two>(&p), Read::Good(Two { id, codec: Codec2::Hevc }) if id == "a"));
+        // One value this version doesn't know: only that one goes back to its default, and the file is kept aside.
+        write_atomic(&p, r#"{"id":"a","codec":"New"}"#).unwrap();
+        assert!(matches!(read_settings::<Two>(&p), Read::Good(Two { id, codec: Codec2::H264 }) if id == "a"));
+        assert_eq!(std::fs::read_to_string(d.join("c.json.bad")).unwrap(), r#"{"id":"a","codec":"New"}"#);
+        // Not JSON at all: kept aside too.
+        write_atomic(&p, "{\"id\":").unwrap();
+        assert!(matches!(read_settings::<Two>(&p), Read::Missing));
+        assert_eq!(std::fs::read_to_string(d.join("c.json.bad")).unwrap(), "{\"id\":");
+        // There but unreadable: never replaced with defaults.
+        std::fs::remove_file(&p).unwrap();
+        std::fs::create_dir(&p).unwrap();
+        assert!(matches!(read_settings::<Two>(&p), Read::Unreadable));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
 
     #[test]
     fn fix_targets_folds_old_deck_and_renames() {

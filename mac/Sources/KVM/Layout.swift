@@ -49,7 +49,7 @@ enum Layout {
             .filter { free(f, $0.key, at: p) }
         guard let (edge, dist) = d.min(by: { $0.value < $1.value }), dist <= 4 else { return nil }
         let frac = edge == "left" || edge == "right" ? (p.y - f.minY) / f.height : (p.x - f.minX) / f.width
-        return (id, edge, frac)
+        return (id, edge, Double(frac))
     }
 
     /// "id,x,y;...": wanted display origins; offsets are kept relative to the main display.

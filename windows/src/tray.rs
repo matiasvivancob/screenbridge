@@ -95,7 +95,7 @@ pub fn run() {
         crate::kvm::start(move || {
             _ = PostMessageW(Some(HWND(h as _)), WM_STATUS, WPARAM(0), LPARAM(0));
         });
-        crate::update::start(restart);
+        crate::update::start(|| sharing(&snapshot()) || LINUX_VIEW.lock().unwrap().is_some(), restart);
         crate::update::start_menu_entry();
         on_status(hwnd); // status.json from a previous run must not say "sharing"
         if !std::env::args().any(|a| a == "--restart") {
@@ -395,7 +395,9 @@ unsafe fn show_menu(hwnd: HWND) {
                 let mut c = crate::config::Config::load();
                 c.update_channel = CHANNELS[id - ID_CHANNEL_BASE].0;
                 let _ = c.save();
-                crate::update::check_now();
+                if c.update_channel != crate::config::Channel::Off {
+                    crate::update::check_now();
+                }
             }
             ID_QUIT => {
                 shutdown();

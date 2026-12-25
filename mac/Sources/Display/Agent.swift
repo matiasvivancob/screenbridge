@@ -226,6 +226,7 @@ final class Session {
     var welcomed = false
     var awaitingApproval = false
     var screens: [Int: Screen] = [:]
+    private var retrying = Set<Int>() // displays macOS refused once; asked for again shortly
     var layout: [LayoutDisplay] = []
     var lastPing = Date()
     var watchdog: Timer?
@@ -302,7 +303,10 @@ final class Session {
         case "add" where welcomed:
             add(m)
         case "remove" where welcomed:
-            if let id = m["id"] as? Int, let s = screens.removeValue(forKey: id) { s.stop() }
+            if let id = m["id"] as? Int {
+                retrying.remove(id)
+                screens.removeValue(forKey: id)?.stop()
+            }
             changed()
         case "ping" where welcomed:
             send(["type": "pong"]) // lets the PC detect a Mac that vanished without closing the connection
@@ -327,7 +331,8 @@ final class Session {
     }
 
     /// Turns one display on. The PC has already opened its viewer and is listening on `port`.
-    func add(_ m: [String: Any]) {
+    /// `again`: the second try, after macOS refused the display.
+    func add(_ m: [String: Any], again: Bool = false) {
         guard CGPreflightScreenCaptureAccess() else {
             CGRequestScreenCaptureAccess()
             send(["type": "error", "message": "Screen Recording permission is missing on the Mac. Allow ScreenBridge in System Settings > Privacy & Security > Screen Recording, then quit and reopen ScreenBridge."])
@@ -355,11 +360,25 @@ final class Session {
             return
         }
         if let old = screens.removeValue(forKey: id) { old.stop() }
+        retrying.remove(id)
+        // macOS neither makes nor removes virtual displays while the built-in screen is asleep. Same as `caffeinate -u`.
+        var user = IOPMAssertionID(0)
+        IOPMAssertionDeclareUserActivity("ScreenBridge: showing a display" as CFString, kIOPMUserActiveLocal, &user)
         // The PC monitor's key is the display's identity (serial), so macOS remembers its arrangement; old PCs send none: slot number.
         let label = (d["label"] as? String).map { String($0.prefix(40)) }
         let key = d["key"] as? String
         guard let s = Screen(index: id, w: w & ~1, h: h & ~1, link: link, settings: enc, label: label, key: key.flatMap { $0.isEmpty ? nil : $0 }) else {
-            send(["type": "error", "message": "Could not create a virtual display on the Mac."])
+            if again {
+                send(["type": "error", "message": "Could not create a virtual display on the Mac."])
+                return
+            }
+            // The screen may still be waking up. The PC waits 3 s for a display before it closes the viewer.
+            retrying.insert(id)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+                guard let self, !self.ended, self.retrying.remove(id) != nil else { return }
+                log("display \(id + 1): trying again")
+                self.add(m, again: true)
+            }
             return
         }
         s.onCursorOverlayChange = { [weak self] in self?.agent.updateCursorWatcher() }

@@ -4,6 +4,7 @@
 //! that tag's source, build it with cargo at low priority, put the new binary in place of the running one (the old
 //! one stays next to it as `*.old`) and restart. Built here rather than downloaded: Linux links the distrobox's own
 //! ffmpeg/SDL, and a locally built exe carries no "downloaded" mark for Defender. Steps go to update.log.
+//! A release waits while this machine is sharing, and is kept only if the new binary starts (`--check`).
 //! Never downgrades. A build made by hand says "-dev" and is replaced only by a higher version number.
 
 use crate::config::{self, Channel};
@@ -17,6 +18,8 @@ use std::time::{Duration, SystemTime};
 pub const VERSION: &str = env!("SB_VERSION");
 const REPO: &str = "matiasvivancob/screenbridge";
 const EVERY: Duration = Duration::from_secs(3600);
+/// Gives up on a dead connection (30 s to connect, or 60 s under 1 KB/s) instead of hanging the updater for good.
+const CURL: [&str; 9] = ["-fsSL", "--retry", "3", "--connect-timeout", "30", "--speed-limit", "1000", "--speed-time", "60"];
 const AGENT: &str = "ScreenBridge-updater";
 
 static STATUS: Mutex<String> = Mutex::new(String::new());
@@ -64,8 +67,9 @@ pub fn check_now() {
     WAKE.1.notify_one();
 }
 
-/// Starts the hourly check. `restart` runs once the new binary is in place; it must start it (or exec it).
-pub fn start(restart: impl FnOnce() + Send + 'static) {
+/// Starts the hourly check. While `sharing` says so, nothing is built or installed, unless it was asked for from the
+/// menu. `restart` runs once the new binary is in place; it must start it (or exec it).
+pub fn start(sharing: impl Fn() -> bool + Send + 'static, restart: impl FnOnce() + Send + 'static) {
     exe();
     std::thread::spawn(move || {
         let mut failed: Option<String> = None; // a tag that failed is retried only from the menu
@@ -73,7 +77,7 @@ pub fn start(restart: impl FnOnce() + Send + 'static) {
         loop {
             let channel = channel();
             if channel != Channel::Off || manual {
-                match once(channel == Channel::Testing, manual, &mut failed) {
+                match once(channel == Channel::Testing, manual, &sharing, &mut failed) {
                     Ok(true) => return restart(),
                     Ok(false) => {}
                     Err(e) => set(format!("Update failed: {e}")),
@@ -98,23 +102,55 @@ fn channel() -> Channel {
 }
 
 /// Ok(true): a new version is installed and the app must restart.
-fn once(testing: bool, manual: bool, failed: &mut Option<String>) -> Result<bool, String> {
-    set("Checking for updates…");
-    let tag = match newest(testing)? {
-        Some(t) if newer(&t, VERSION) => t,
-        _ => {
-            set(format!("Up to date ({VERSION})"));
+fn once(testing: bool, manual: bool, sharing: &dyn Fn() -> bool, failed: &mut Option<String>) -> Result<bool, String> {
+    let tag = loop {
+        set("Checking for updates…");
+        let tag = match newest(testing)? {
+            Some(t) if newer(&t, VERSION) => t,
+            _ => {
+                set(format!("Up to date ({VERSION})"));
+                return Ok(false);
+            }
+        };
+        if !manual && failed.as_deref() == Some(&tag) {
+            set(format!("{tag} failed to install; Check for updates tries again"));
             return Ok(false);
         }
+        if !wait_idle(sharing, manual, &tag, IDLE_POLL) {
+            break tag;
+        }
+        if channel() == Channel::Off {
+            set("Automatic updates are off"); // turned off while it waited
+            return Ok(false);
+        } // else it waited, maybe for days: look again for what is newest now
     };
-    if !manual && failed.as_deref() == Some(&tag) {
-        set(format!("{tag} failed to install; Check for updates tries again"));
-        return Ok(false);
-    }
+    download(&tag)?; // a network failure here is tried again next hour
     *failed = Some(tag.clone());
-    install(&tag)?;
+    build(&tag)?;
+    wait_idle(sharing, manual, &tag, IDLE_POLL); // sharing may have started during the build
+    install()?;
     set(format!("Installed {tag}, restarting"));
     Ok(true)
+}
+
+const IDLE_POLL: Duration = Duration::from_secs(30);
+
+/// Holds an update until sharing stops or someone asks for it from the menu. True if it had to wait.
+fn wait_idle(sharing: &dyn Fn() -> bool, manual: bool, tag: &str, poll: Duration) -> bool {
+    if manual || !sharing() {
+        return false;
+    }
+    set(format!("{tag} is ready; installs when you stop sharing"));
+    let mut g = WAKE.0.lock().unwrap();
+    loop {
+        if std::mem::replace(&mut *g, false) {
+            return false;
+        }
+        g = WAKE.1.wait_timeout(g, poll).unwrap().0;
+        if !*g && !sharing() {
+            return true;
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -129,7 +165,7 @@ struct Release {
 /// Highest version among the latest 30 releases (by version, not by date).
 fn newest(testing: bool) -> Result<Option<String>, String> {
     let url = format!("https://api.github.com/repos/{REPO}/releases?per_page=30");
-    let body = run(tool("curl").args(["-fsSL", "-A", AGENT, "-H", "Accept: application/vnd.github+json", &url]))?;
+    let body = run(tool("curl").args(CURL).args(["-A", AGENT, "-H", "Accept: application/vnd.github+json", &url]))?;
     let list: Vec<Release> = serde_json::from_slice(&body).map_err(|e| format!("GitHub answer: {e}"))?;
     Ok(list
         .into_iter()
@@ -139,9 +175,17 @@ fn newest(testing: bool) -> Result<Option<String>, String> {
         .map(|(_, t)| t))
 }
 
-/// Download, build, swap. The source goes to `<settings>/update/src`, the cargo cache to `update/target`.
-fn install(tag: &str) -> Result<(), String> {
-    let dir = config::dir().join("update");
+fn krate(src: &Path) -> PathBuf {
+    src.join(if cfg!(windows) { "windows" } else { "linux" })
+}
+
+fn work_dir() -> PathBuf {
+    config::dir().join("update")
+}
+
+/// Everything that needs the network: the source, to `<settings>/update/src`, and the crates it uses.
+fn download(tag: &str) -> Result<(), String> {
+    let dir = work_dir();
     let src = dir.join("src");
     let _ = std::fs::remove_dir_all(&src);
     std::fs::create_dir_all(&src).map_err(|e| format!("{}: {e}", src.display()))?;
@@ -149,22 +193,55 @@ fn install(tag: &str) -> Result<(), String> {
     set(format!("Downloading {tag}…"));
     let tgz = dir.join("src.tar.gz");
     let url = format!("https://codeload.github.com/{REPO}/tar.gz/refs/tags/{tag}");
-    run(tool("curl").args(["-fsSL", "-A", AGENT, "-o"]).arg(&tgz).arg(&url))?;
+    run(tool("curl").args(CURL).args(["-A", AGENT, "-o"]).arg(&tgz).arg(&url))?;
     run(tool("tar").arg("-xzf").arg(&tgz).arg("--strip-components=1").arg("-C").arg(&src))?;
 
-    set(format!("Building {tag}…"));
-    let target = dir.join("target");
-    let krate = src.join(if cfg!(windows) { "windows" } else { "linux" });
+    let krate = krate(&src);
     if !krate.join("Cargo.toml").exists() {
         return Err(format!("{tag} has no {} app", krate.file_name().unwrap().to_string_lossy()));
     }
-    run(cargo().current_dir(&krate).args(["build", "--release", "--locked"]).env("CARGO_TARGET_DIR", &target).env("SB_RELEASE_VERSION", tag.trim_start_matches('v')))?;
+    run(cargo().current_dir(&krate).args(["fetch", "--locked"]))?;
+    Ok(())
+}
 
-    let out = target.join("release");
+/// The new binary, in `update/target/release` (the cargo cache stays there between updates).
+fn built() -> PathBuf {
+    work_dir().join("target").join("release").join(if cfg!(windows) { "screenbridge.exe" } else { "screenbridge" })
+}
+
+fn build(tag: &str) -> Result<(), String> {
+    set(format!("Building {tag}…"));
+    let version = tag.trim_start_matches('v');
+    run(cargo().current_dir(krate(&work_dir().join("src"))).args(["build", "--release", "--locked"]).env("CARGO_TARGET_DIR", work_dir().join("target")).env("SB_RELEASE_VERSION", version))?;
+    starts(&built(), Duration::from_secs(60)).map_err(|e| format!("{tag} doesn't start on this machine, keeping {VERSION}: {e}"))
+}
+
+/// Runs `exe --check` (prints the version and ends): a build missing a library, or blocked here, never replaces a working one.
+fn starts(exe: &Path, limit: Duration) -> Result<(), String> {
+    use std::process::Stdio;
+    let mut c = hidden(Command::new(exe)).arg("--check").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map_err(|e| e.to_string())?;
+    let t = std::time::Instant::now();
+    loop {
+        match c.try_wait() {
+            Ok(Some(s)) if s.success() => return Ok(()),
+            Ok(Some(s)) => return Err(s.to_string()),
+            Ok(None) if t.elapsed() < limit => std::thread::sleep(Duration::from_millis(50)),
+            _ => {
+                let _ = c.kill();
+                let _ = c.wait();
+                return Err(format!("no answer in {} s", limit.as_secs()));
+            }
+        }
+    }
+}
+
+/// Swaps the new binary in.
+fn install() -> Result<(), String> {
+    let new = built();
     let exe = exe();
-    replace(&out.join(if cfg!(windows) { "screenbridge.exe" } else { "screenbridge" }), &exe)?;
+    replace(&new, &exe)?;
     #[cfg(not(windows))]
-    replace(&out.join("libSDL3.so.0"), &exe.with_file_name("libSDL3.so.0"))?; // see linux/build.rs
+    replace(&new.with_file_name("libSDL3.so.0"), &exe.with_file_name("libSDL3.so.0"))?; // see linux/build.rs
     Ok(())
 }
 
@@ -178,6 +255,7 @@ fn replace(new: &Path, dst: &Path) -> Result<(), String> {
         std::fs::rename(dst, &old).map_err(|e| format!("can't move {} aside: {e}", dst.display()))?;
     }
     if let Err(e) = std::fs::copy(new, dst) {
+        let _ = std::fs::remove_file(dst); // half a copy
         let _ = std::fs::rename(&old, dst);
         return Err(format!("can't write {}: {e}", dst.display()));
     }
@@ -308,6 +386,25 @@ fn newer(tag: &str, current: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn waits_until_nobody_is_sharing() {
+        use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+        let asked = AtomicU32::new(0);
+        assert!(!wait_idle(&|| false, false, "", Duration::from_millis(1))); // idle: nothing to wait for
+        assert!(wait_idle(&|| asked.fetch_add(1, SeqCst) < 3, false, "", Duration::from_millis(1)));
+        assert_eq!(asked.load(SeqCst), 4);
+        assert!(!wait_idle(&|| true, true, "", Duration::from_millis(1))); // asked from the menu: now
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_build_must_run_before_it_is_installed() {
+        assert!(starts(Path::new("/bin/true"), Duration::from_secs(5)).is_ok());
+        assert!(starts(Path::new("/bin/false"), Duration::from_secs(5)).is_err());
+        assert!(starts(Path::new("/no/such/file"), Duration::from_secs(5)).is_err());
+        assert!(starts(Path::new("/usr/bin/yes"), Duration::from_millis(100)).is_err()); // hangs
+    }
 
     #[test]
     fn order() {

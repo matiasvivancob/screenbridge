@@ -21,33 +21,42 @@ private let logFile = FileManager.default.homeDirectoryForCurrentUser.appendingP
 private let logQueue = DispatchQueue(label: "log", qos: .utility)
 private var logHandle: FileHandle?
 
-/// NSLog plus a file (~/Library/Logs/ScreenBridge.log) that survives restarts.
+/// NSLog plus a file (~/Library/Logs/ScreenBridge.log) that survives restarts. Past 5 MB it becomes
+/// ScreenBridge.log.old: the per-second latency lines add up to tens of MB a day.
 func log(_ s: String) {
     NSLog("%@", s)
     logQueue.async {
         let data = Data("\(Date().formatted(.iso8601)) \(s)\n".utf8)
-        if logHandle == nil {
-            if !FileManager.default.fileExists(atPath: logFile.path) {
-                FileManager.default.createFile(atPath: logFile.path, contents: nil)
+        for _ in 0..<2 { // a second try with a fresh handle if the first one went bad
+            if logHandle == nil {
+                if !FileManager.default.fileExists(atPath: logFile.path) {
+                    FileManager.default.createFile(atPath: logFile.path, contents: nil)
+                }
+                logHandle = try? FileHandle(forWritingTo: logFile)
+                _ = try? logHandle?.seekToEnd()
             }
-            logHandle = try? FileHandle(forWritingTo: logFile)
-            _ = try? logHandle?.seekToEnd()
-        }
-        if let h = logHandle {
+            guard let h = logHandle else { return }
             do {
                 try h.write(contentsOf: data)
+                if try h.offset() > 5_000_000 {
+                    try? h.close()
+                    logHandle = nil
+                    rotate(logFile)
+                }
                 return
             } catch {
                 try? h.close()
                 logHandle = nil
             }
         }
-        if let h = try? FileHandle(forWritingTo: logFile) {
-            _ = try? h.seekToEnd()
-            try? h.write(contentsOf: data)
-            logHandle = h
-        }
     }
+}
+
+/// `x.log` -> `x.log.old`, replacing the previous one.
+func rotate(_ file: URL) {
+    let old = file.appendingPathExtension("old")
+    try? FileManager.default.removeItem(at: old)
+    try? FileManager.default.moveItem(at: file, to: old)
 }
 
 /// Gates ProcessInfo.beginActivity on any visible display or active KVM so idle overhead stays low.
@@ -485,7 +494,6 @@ final class Screen: NSObject, SCStreamOutput, SCStreamDelegate {
         self.link = link
         q = DispatchQueue(label: "screen\(index)", qos: .userInteractive)
         sendQ = DispatchQueue(label: "send\(index)", qos: .userInteractive)
-        Activity.setDisplayVisible(index: index, visible: true)
         let d = CGVirtualDisplayDescriptor()
         d.queue = DispatchQueue.main
         d.name = label.map { "\($0) (ScreenBridge)" } ?? "ScreenBridge \(index + 1)"
@@ -510,6 +518,7 @@ final class Screen: NSObject, SCStreamOutput, SCStreamDelegate {
         }
         display = vd
         enc = settings
+        Activity.setDisplayVisible(index: index, visible: true)
         super.init()
         setMode(fps: enc.fps)
         encoderReady = makeSession()

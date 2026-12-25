@@ -632,11 +632,13 @@ pub(super) fn hook(h: &mut Hooks) {
             h.mouse = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), inst, 0).unwrap_or_default();
             h.key = SetWindowsHookExW(WH_KEYBOARD_LL, Some(key_proc), inst, 0).unwrap_or_default();
         }
-        if !old_m.is_invalid() {
-            _ = UnhookWindowsHookEx(old_m);
-        }
-        if !old_k.is_invalid() {
-            _ = UnhookWindowsHookEx(old_k);
+        // Windows can refuse a new hook; the old one keeps working then.
+        for (new, old) in [(&mut h.mouse, old_m), (&mut h.key, old_k)] {
+            if new.is_invalid() && enabled() {
+                *new = old;
+            } else if !old.is_invalid() {
+                _ = UnhookWindowsHookEx(old);
+            }
         }
     }
 }

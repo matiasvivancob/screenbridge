@@ -38,6 +38,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         host.reverseWheel = { [weak self] in self?.pointer.reverseScroll == true }
         host.start()  // after gestures: the newer tap sees events first
         updater.onInstalled = { Self.relaunch() }
+        updater.sharing = { [weak self] in self.map { $0.agent.linkInfo != nil || $0.host.active } ?? false }
         updater.start()
     }
 
@@ -192,7 +193,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc func pickChannel(_ sender: NSMenuItem) {
         guard let c = (sender.representedObject as? String).flatMap(Updater.Channel.init(rawValue:)) else { return }
         updater.channel = c
-        updater.check(manual: true)
+        if c != .off { updater.check(manual: true) }
     }
 
     /// Sockets are pinned when they are created, so the app restarts to apply the new interface; the PC reconnects by itself.
@@ -269,6 +270,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 }
 
+// The updater runs a new build with --check before installing it: does it start on this Mac?
+if CommandLine.arguments.contains("--check") {
+    print(Updater.version)
+    exit(0)
+}
 let app = NSApplication.shared
 let delegate = AppDelegate()
 app.delegate = delegate

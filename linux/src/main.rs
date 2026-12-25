@@ -40,8 +40,11 @@ fn main() {
         let deck = std::fs::read_to_string("/sys/devices/virtual/dmi/id/product_name").is_ok_and(|p| matches!(p.trim(), "Jupiter" | "Galileo"));
         unsafe { std::env::set_var("COMPUTERNAME", if deck { "Steam Deck".into() } else { h }) };
     }
-    let rx = viewer::init();
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--check") {
+        return println!("{}", update::VERSION); // the updater: does this build start here? Nothing else may run first
+    }
+    let rx = viewer::init();
     if let Some(i) = args.iter().position(|a| a == "--view") {
         let port = args.get(i + 1).and_then(|p| p.parse().ok()).unwrap_or(config::FIRST_VIDEO_PORT);
         let monitors = config::monitors();
@@ -63,16 +66,25 @@ fn main() {
     }
 
     println!("ScreenBridge {}", update::VERSION);
+    // linux/service.sh restarts the service if this file doesn't appear after a start.
+    if let Some(d) = std::env::var_os("XDG_RUNTIME_DIR") {
+        let _ = std::fs::write(std::path::Path::new(&d).join("screenbridge.ready"), update::VERSION);
+    }
     kvm::start();
     let (cmd, cmds) = mpsc::channel();
+    let state = session::new_state();
     let quit = cmd.clone();
-    update::start(move || {
+    let st = state.clone();
+    let sharing = move || {
+        let s = st.lock().unwrap();
+        matches!(s.status, session::Status::Linked(_)) && s.displays.iter().any(|d| d.on) || kvm::IN_USE.load(Ordering::Relaxed) || share::showing()
+    };
+    update::start(sharing, move || {
         let _ = quit.send(session::Command::Quit); // the Mac drops this machine's displays cleanly
         std::thread::sleep(std::time::Duration::from_secs(1));
         update::reexec();
     });
     let macs = session::Macs::default();
-    let state = session::new_state();
     let (m, s, c) = (macs.clone(), state.clone(), cmd.clone());
     std::thread::spawn(move || session::discover(m));
     let turn_on = AtomicBool::new(args.iter().any(|a| a == "--on"));

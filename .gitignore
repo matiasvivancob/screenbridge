@@ -5,3 +5,4 @@
 *.log
 .DS_Store
 /mac/.deps/
+__pycache__/
