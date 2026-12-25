@@ -1,0 +1,50 @@
+# Compiles and tests all three apps on every pull request and every push to unified.
+# It only checks: releases are still built by each machine from the tagged source (windows/src/update.rs).
+name: CI
+on:
+  pull_request:
+  push:
+    branches: [unified]
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  mac:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - run: sw_vers && swift --version
+      - run: sh mac/build.sh --dev
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: windows
+      - run: cargo test --locked
+        working-directory: windows
+      - run: cargo build --release --locked
+        working-directory: windows
+
+  linux:
+    runs-on: ubuntu-latest
+    container: fedora:latest # what the machines build in (distrobox)
+    timeout-minutes: 30
+    steps:
+      - run: dnf -y -q install git gcc cargo pkgconf-pkg-config SDL3-devel ffmpeg-free-devel python3
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: linux
+      - run: python3 -m py_compile linux/src/share.py
+      - run: cargo test --locked
+        working-directory: linux
+      - run: cargo build --release --locked
+        working-directory: linux
