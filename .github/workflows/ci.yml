@@ -13,7 +13,7 @@ concurrency:
 
 jobs:
   mac:
-    runs-on: macos-latest
+    runs-on: macos-26-intel # GitHub often has no Apple Silicon machine to give (2026-12-25), and a release needs this job
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
@@ -21,8 +21,7 @@ jobs:
       - run: sh mac/build.sh --dev
       - run: mac/build/ScreenBridge.app/Contents/MacOS/ScreenBridge --check
 
-  # macOS 27, as on the owner's Mac. Not needed for a release: GitHub has few of these machines and often gives none
-  # (2026-12-25), and every change was already tried here in its pull request.
+  # macOS 27 on Apple Silicon, as on the owner's Mac. Not needed for a release, for the same reason, and every change was already tried here in its pull request.
   mac-27:
     if: github.event_name == 'pull_request'
     runs-on: xcode-27
