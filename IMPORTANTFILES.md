@@ -40,10 +40,14 @@ Paths relative to the repo root (`~/Github/screenbridge` on the Mac, `D:\Github\
 | `src/viewer.rs`, `src/video.rs`, `src/decode.c` | Viewer for the Mac's displays |
 | `build.rs` | Builds `decode.c`, copies the container's SDL next to the app |
 | `src/kvm.rs` | KVM receiver (`/dev/uinput`) |
+| `service.sh`, `test-service.sh` | Service starter that restarts a hung start (`install` once per machine), and its test |
 | `src/share.rs`, `src/share.py` | Extra monitor for the Mac (portal + GStreamer, TCP 47813) |
 | Mac: `mac/Sources/KVM/Host.swift`, `mac/Sources/Display/Viewer.swift` | Mac drives the Deck, shows its extra monitor |
 | PC: `windows/src/kvm/{mod,hooks,net}.rs`, `session.rs` (`discover`), `settings.rs` (Machines tab) | PC drives Linux machines: `machines` in the PC's `kvm.json`, announced ones in `machines.json` |
 | `~/.config/ScreenBridge/{config.json,kvm.json,share-token}` | Deck settings, allowed hosts, remembered portal answer |
+
+## Automation
+`.github/workflows/ci.yml`: compiles and tests the three apps; publishes testing releases from `unified`.
 
 ## Docs
 `README.md`, `CHANGELOG.md`, `VERSION` (0.2.0), `docs/{ARCHITECTURE,CODECS,INSTALL,PROTOCOL,TROUBLESHOOTING,USAGE}.md` (KVM covered in USAGE, ARCHITECTURE, PROTOCOL, TROUBLESHOOTING; `MOUSE.md` for mouse diagnostics), plus `AGENTS.md`, `CLAUDE.md`, `STATUS.md`, `TODO.md`, this file.

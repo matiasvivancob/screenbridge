@@ -14,6 +14,7 @@ use std::net::{IpAddr, TcpListener, TcpStream, UdpSocket};
 use std::os::fd::AsRawFd;
 use std::collections::HashMap;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 const PORT: u16 = 47812;
@@ -146,6 +147,8 @@ struct Trust {
 static TRUST: Mutex<Option<Trust>> = Mutex::new(None);
 /// Ids the dialog asked about, and when: an id isn't asked about again for `ASK_AGAIN` (its computer keeps retrying).
 static ASKED: Mutex<Option<HashMap<String, Instant>>> = Mutex::new(None);
+/// Another computer's keyboard and mouse are on this machine right now (an update waits for it).
+pub static IN_USE: AtomicBool = AtomicBool::new(false);
 const ASK_AGAIN: Duration = Duration::from_secs(300);
 
 /// Whether a connection from `ip` whose first line is `first` may drive or watch this machine. An id that isn't the
@@ -197,15 +200,39 @@ fn ask(ip: IpAddr, id: &str) {
 }
 
 /// A connection's first line, without the newline. Reads byte by byte so nothing after it is taken from the socket.
+/// `LEASE` is for the whole line: the callers accept no one else meanwhile.
 pub fn first_line(mut s: &TcpStream) -> io::Result<String> {
-    s.set_read_timeout(Some(LEASE))?;
+    let end = Instant::now() + LEASE;
     let mut line = Vec::new();
     let mut b = [0];
-    while s.read(&mut b)? == 1 && b[0] != b'\n' && line.len() < 256 {
+    loop {
+        let left = end.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        s.set_read_timeout(Some(left))?;
+        if s.read(&mut b)? != 1 || b[0] == b'\n' || line.len() >= 256 {
+            break;
+        }
         line.push(b[0]);
     }
+    s.set_read_timeout(Some(LEASE))?;
     Ok(String::from_utf8_lossy(&line).trim_end().to_string())
 }
+
+/// Runs `f` again whenever it ends: a port still in use or a missing /dev/uinput at login is a retry, not the end.
+pub fn keep(name: &str, every: Duration, mut f: impl FnMut() -> io::Result<()>) {
+    let mut said = String::new();
+    loop {
+        let why = f().map_or_else(|e| e.to_string(), |_| "ended".into());
+        if why != said {
+            println!("{name}: {why}; trying again every {} s", every.as_secs());
+            said = why;
+        }
+        std::thread::sleep(every);
+    }
+}
+pub const AGAIN: Duration = Duration::from_secs(5);
 
 /// Starts listening, here and in share.rs, and announcing this machine.
 pub fn start() {
@@ -219,23 +246,17 @@ pub fn start() {
     };
     *TRUST.lock().unwrap() = Some(t);
     crate::share::start();
-    std::thread::spawn(|| {
-        if let Err(e) = serve() {
-            println!("kvm: stopped: {e}");
-        }
-    });
-    std::thread::spawn(announce);
+    std::thread::spawn(|| keep("kvm", AGAIN, serve));
+    std::thread::spawn(|| keep("announce", AGAIN, announce));
 }
 
 /// Every 2 s, to 255.255.255.255:47801, so the PC can list this machine by name (docs/PROTOCOL.md, Discovery).
-fn announce() {
+fn announce() -> io::Result<()> {
     let id = crate::config::Config::load().pc_id;
     let name = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Linux".into());
     let msg = serde_json::json!({"type": "target", "id": id, "name": name, "offers": ["input", "screen"], "input": PORT, "screen": crate::share::PORT, "version": 1}).to_string();
-    let sock = match UdpSocket::bind(("0.0.0.0", 0)).and_then(|s| s.set_broadcast(true).map(|_| s)) {
-        Ok(s) => s,
-        Err(e) => return println!("announce: {e}"),
-    };
+    let sock = UdpSocket::bind(("0.0.0.0", 0))?;
+    sock.set_broadcast(true)?;
     let mut failing = false;
     loop {
         let r = sock.send_to(msg.as_bytes(), ("255.255.255.255", crate::config::DISCOVERY_PORT));
@@ -260,6 +281,7 @@ fn serve() -> io::Result<()> {
         }
         println!("kvm: {} connected", from.ip());
         let end = session(&s, &mut dev, first);
+        IN_USE.store(false, Ordering::Relaxed);
         dev.release()?;
         println!("kvm: {} gone ({end:?})", from.ip());
     }
@@ -279,10 +301,12 @@ fn session(s: &TcpStream, dev: &mut Device, first: String) -> io::Result<()> {
             Some("e") => {
                 dev.release()?;
                 on = true;
+                IN_USE.store(true, Ordering::Relaxed);
             }
             Some("l") => {
                 dev.release()?;
                 on = false;
+                IN_USE.store(false, Ordering::Relaxed);
             }
             Some("r") => dev.release()?,
             _ if on => {
@@ -302,6 +326,25 @@ fn session(s: &TcpStream, dev: &mut Device, first: String) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn first_line_gives_up_on_a_trickle() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut c = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        std::thread::spawn(move || while c.write_all(b"x").is_ok() { std::thread::sleep(Duration::from_millis(500)) });
+        let (s, t) = (l.accept().unwrap().0, Instant::now());
+        assert!(first_line(&s).is_err());
+        assert!(t.elapsed() < LEASE + Duration::from_secs(1), "{:?}", t.elapsed());
+    }
+
+    #[test]
+    fn keep_restarts_what_ends() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || keep("test", Duration::from_millis(1), || tx.send(()).map_err(|_| io::Error::other("again")).and(Err(io::Error::other("again")))));
+        for _ in 0..3 {
+            rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        }
+    }
 
     #[test]
     fn lines_to_events() {

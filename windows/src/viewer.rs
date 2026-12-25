@@ -1018,7 +1018,9 @@ fn receive_tcp(addr: SocketAddr, blank: bool, hwnd: isize, title: String, size: 
                             if gpu.present(&pic, drawn, None, false).is_err() {
                                 let Some(g) = gpu_new() else { break 'conn "closed".into() };
                                 gpu = g;
-                                dec = None; // tied to the old device; the next keyframe brings it back
+                                // The decoder went with the old device, and the next keyframe can be many minutes
+                                // away (share.py sends almost none): a new connection starts with one.
+                                break 'conn "graphics restarted".into();
                             }
                             last = Some(pic);
                             if let Some(f) = ON_FIRST_PICTURE.lock().unwrap().take() {

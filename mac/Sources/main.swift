@@ -38,6 +38,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         host.reverseWheel = { [weak self] in self?.pointer.reverseScroll == true }
         host.start()  // after gestures: the newer tap sees events first
         updater.onInstalled = { Self.relaunch() }
+        updater.sharing = { [weak self] in self.map { $0.agent.linkInfo != nil || $0.host.active } ?? false }
         updater.start()
     }
 
@@ -269,6 +270,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 }
 
+// The updater runs a new build with --check before installing it: does it start on this Mac?
+if CommandLine.arguments.contains("--check") {
+    print(Updater.version)
+    exit(0)
+}
 let app = NSApplication.shared
 let delegate = AppDelegate()
 app.delegate = delegate

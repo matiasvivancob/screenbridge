@@ -24,6 +24,9 @@ use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetP
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--check") {
+        return; // the updater: does this build start here? Nothing else may run first
+    }
     if args.iter().any(|a| a == "--mouse-profile") {
         if let Err(e) = kvm::mouse_profile() {
             let _ = std::fs::write(config::dir().join("mouse-profile-error.txt"), e.to_string());

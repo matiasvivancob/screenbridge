@@ -5,6 +5,7 @@ import Foundation
 /// pre-releases too, off = only when asked). If it is newer than this build, download that tag's source, build it here
 /// with mac/build.sh (this Mac's signing identity, so Screen Recording/Accessibility and the input helper keep trusting
 /// it), swap the app bundle (the old one goes to ~/Library/Caches/ScreenBridge/update/previous.app) and relaunch.
+/// A release waits while this Mac is sharing, and is installed only if the new build starts (`--check`).
 /// Never downgrades; a hand build ("-dev") is replaced only by a higher version number.
 /// The root input helper keeps running its old copy until the next reboot.
 final class Updater {
@@ -20,14 +21,19 @@ final class Updater {
     }
 
     static let repo = "matiasvivancob/screenbridge"
+    /// Gives up on a dead connection (30 s to connect, or 60 s under 1 KB/s) instead of hanging the updater for good.
+    static let curl = ["-fsSL", "--retry", "3", "--connect-timeout", "30", "--speed-limit", "1000", "--speed-time", "60"]
     static let agent = "ScreenBridge-updater"
     static var version: String { Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.0.0-dev" }
     let dir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("ScreenBridge/update")
 
     /// Runs on the main queue once the new app is in place; it must relaunch.
     var onInstalled: () -> Void = {}
+    /// Main queue: a PC is linked or this Mac drives another machine. Updates wait for it, unless asked for from the menu.
+    var sharing: () -> Bool = { false }
     private(set) var status = "Not checked yet"
     private var busy = false
+    private var now = false  // main queue: asked for from the menu, so don't wait
     private var failedTag: String?  // retried only from the menu
     private var timer: Timer?
 
@@ -43,6 +49,7 @@ final class Updater {
 
     /// Main queue only.
     func check(manual: Bool) {
+        if manual { now = true }
         guard !busy, manual || channel != .off else { return }
         busy = true
         let testing = channel == .testing
@@ -50,26 +57,43 @@ final class Updater {
         DispatchQueue.global(qos: .utility).async { [self] in
             var installed = false
             do {
-                if let tag = try newest(testing: testing), Self.newer(tag, than: Self.version) {
+                while true {
+                    guard let tag = try newest(testing: testing), Self.newer(tag, than: Self.version) else {
+                        say("Up to date (\(Self.version))")
+                        break
+                    }
                     if !manual && tag == failedTag {
                         say("\(tag) failed to install; Check for Updates tries again")
-                    } else {
-                        failedTag = tag
-                        try install(tag)
-                        installed = true
-                        say("Installed \(tag), restarting")
+                        break
                     }
-                } else {
-                    say("Up to date (\(Self.version))")
+                    if waitIdle(tag) { continue }  // waited, maybe for days: look again for what is newest now
+                    try download(tag)  // a network failure here is tried again next hour
+                    failedTag = tag
+                    let built = try build(tag)
+                    _ = waitIdle(tag)  // sharing may have started during the build
+                    try install(built)
+                    installed = true
+                    say("Installed \(tag), restarting")
+                    break
                 }
             } catch {
                 say("Update failed: \(error.localizedDescription)")
             }
             DispatchQueue.main.async { [self] in
                 busy = false
+                now = false
                 if installed { onInstalled() }
             }
         }
+    }
+
+    /// Holds an update until sharing stops or someone asks for it from the menu. True if it had to wait.
+    private func waitIdle(_ tag: String) -> Bool {
+        let held = { DispatchQueue.main.sync { !self.now && self.sharing() } }
+        guard held() else { return false }
+        say("\(tag) is ready; installs when you stop sharing")
+        repeat { sleep(30) } while held()
+        return true
     }
 
     private func say(_ s: String) {
@@ -79,7 +103,7 @@ final class Updater {
 
     /// Highest version among the latest 30 releases (by version, not by date).
     private func newest(testing: Bool) throws -> String? {
-        let body = try run("/usr/bin/curl", ["-fsSL", "-A", Self.agent, "-H", "Accept: application/vnd.github+json",
+        let body = try run("/usr/bin/curl", Self.curl + ["-A", Self.agent, "-H", "Accept: application/vnd.github+json",
                                              "https://api.github.com/repos/\(Self.repo)/releases?per_page=30"])
         guard let list = try JSONSerialization.jsonObject(with: body) as? [[String: Any]] else { throw Failure("unexpected GitHub answer") }
         let tags = list.filter { ($0["draft"] as? Bool) != true && (testing || ($0["prerelease"] as? Bool) != true) }
@@ -87,18 +111,23 @@ final class Updater {
         return tags.reduce(nil as String?) { best, t in best.map { Self.newer(t, than: $0) ? t : $0 } ?? t }
     }
 
-    private func install(_ tag: String) throws {
+    private var src: URL { dir.appendingPathComponent("src") }
+
+    private func download(_ tag: String) throws {
         let fm = FileManager.default
-        let src = dir.appendingPathComponent("src")
         try? fm.removeItem(at: src)
         try fm.createDirectory(at: src, withIntermediateDirectories: true)
 
         say("Downloading \(tag)…")
         let tgz = dir.appendingPathComponent("src.tar.gz").path
-        try run("/usr/bin/curl", ["-fsSL", "-A", Self.agent, "-o", tgz, "https://codeload.github.com/\(Self.repo)/tar.gz/refs/tags/\(tag)"])
+        try run("/usr/bin/curl", Self.curl + ["-A", Self.agent, "-o", tgz, "https://codeload.github.com/\(Self.repo)/tar.gz/refs/tags/\(tag)"])
         try run("/usr/bin/tar", ["-xzf", tgz, "--strip-components=1", "-C", src.path])
         guard fm.fileExists(atPath: src.appendingPathComponent("mac/build.sh").path) else { throw Failure("\(tag) has no Mac app") }
+    }
 
+    /// The new app, checked to start on this Mac.
+    private func build(_ tag: String) throws -> URL {
+        let fm = FileManager.default
         say("Building \(tag)…")
         // Keep the Karabiner headers build.sh clones between updates.
         let deps = dir.appendingPathComponent("deps")
@@ -108,6 +137,16 @@ final class Updater {
         try run("/bin/sh", ["mac/build.sh", "--dev"], cwd: src, env: ["SB_RELEASE_VERSION": v])
 
         let built = src.appendingPathComponent("mac/build/ScreenBridge.app")
+        do {
+            try run(built.appendingPathComponent("Contents/MacOS/ScreenBridge").path, ["--check"], limit: 60)
+        } catch {
+            throw Failure("\(tag) doesn't start on this Mac, keeping \(Self.version): \(error.localizedDescription)")
+        }
+        return built
+    }
+
+    private func install(_ built: URL) throws {
+        let fm = FileManager.default
         let dest = URL(fileURLWithPath: Bundle.main.bundlePath)
         let old = dir.appendingPathComponent("previous.app")
         try? fm.removeItem(at: old)
@@ -115,6 +154,7 @@ final class Updater {
         do {
             try run("/usr/bin/ditto", [built.path, dest.path])
         } catch {
+            try? fm.removeItem(at: dest)  // half a copy
             try? fm.moveItem(at: old, to: dest)
             throw error
         }
@@ -129,8 +169,9 @@ final class Updater {
     /// Runs to the end at low priority; stdout on success. Output and errors go to ~/Library/Logs/ScreenBridge-update.log,
     /// the last error line to the menu.
     @discardableResult
-    private func run(_ tool: String, _ args: [String], cwd: URL? = nil, env: [String: String] = [:]) throws -> Data {
+    private func run(_ tool: String, _ args: [String], cwd: URL? = nil, env: [String: String] = [:], limit: Double? = nil) throws -> Data {
         let logURL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/ScreenBridge-update.log")
+        if let size = try? FileManager.default.attributesOfItem(atPath: logURL.path)[.size] as? Int, size > 5_000_000 { rotate(logURL) }
         if !FileManager.default.fileExists(atPath: logURL.path) { FileManager.default.createFile(atPath: logURL.path, contents: nil) }
         let logFile = try FileHandle(forWritingTo: logURL)
         defer { try? logFile.close() }
@@ -154,6 +195,7 @@ final class Updater {
         group.enter()
         DispatchQueue.global().async { stderr = err.fileHandleForReading.readDataToEndOfFile(); group.leave() }
         try p.run()
+        if let limit { DispatchQueue.global().asyncAfter(deadline: .now() + limit) { if p.isRunning { p.terminate() } } }
         p.waitUntilExit()
         group.wait()
         if tool != "/usr/bin/curl" || p.terminationStatus != 0 { logFile.write(stdout) }

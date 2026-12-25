@@ -9,7 +9,7 @@ use std::io::{self, Read, Write};
 use std::net::{IpAddr, TcpListener, TcpStream};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 pub const PORT: u16 = 47813;
@@ -18,20 +18,22 @@ const KBPS: u32 = 20000;
 pub const REPLACED: [u8; 4] = [0xFF; 4];
 const REPLACED_FOR: Duration = Duration::from_secs(10);
 
+/// The running share and the address it shows on.
+static CURRENT: Mutex<Option<(Child, IpAddr)>> = Mutex::new(None);
+
+pub fn showing() -> bool {
+    CURRENT.lock().unwrap().is_some()
+}
+
 pub fn start() {
-    std::thread::spawn(|| {
-        if let Err(e) = serve() {
-            println!("share: stopped: {e}");
-        }
-    });
+    std::thread::spawn(|| crate::kvm::keep("share", crate::kvm::AGAIN, serve));
 }
 
 fn serve() -> io::Result<()> {
     let l = TcpListener::bind(("0.0.0.0", PORT))?;
     println!("share: listening on {PORT}");
     restore();
-    // The running share and the address it shows on.
-    let current: Arc<Mutex<Option<(Child, IpAddr)>>> = Arc::default();
+    let current = &CURRENT;
     let mut displaced: Vec<(IpAddr, Instant)> = Vec::new();
     loop {
         let Ok((s, from)) = l.accept() else { continue };
@@ -65,7 +67,6 @@ fn serve() -> io::Result<()> {
                 displaced.push((ip, Instant::now()));
             }
         }
-        let current = current.clone();
         std::thread::spawn(move || {
             let mut buf = [0; 64];
             let why = loop {

@@ -1,6 +1,13 @@
 # STATUS.md
 
-Last updated: 2026-12-10. Update this whenever state changes.
+Last updated: 2026-12-25. Update this whenever state changes.
+
+## 2026-12-25: audit, reliability and automation (0.3.0-beta.10; compiled and tested by CI, not run on the real machines)
+- Updates (`update.rs`, `Updater.swift`): held while sharing (`wait_idle`, polled every 30 s, before the build and before the swap); download (with `cargo fetch`) split from build, only a failed build marks the tag as failed; the new binary must pass `--check` before it is swapped in. No automatic rollback for a version that starts and then misbehaves: the old one is still `*.old` / `previous.app`.
+- Settings (`config.rs`): `read_settings` (locked: defaults for this run, never saved; bad value: only that one is reset; original in `*.bad`) and `write_atomic` for every settings file.
+- Linux: `kvm::keep` retries the KVM, share and announce threads; `first_line` has one 3 s limit for the whole line (a trickling client held the accept loop for 128 s in a test). `linux/service.sh`: drop-in for the existing `screenbridge.service`; needs `screenbridge.ready`, written by the app from this version on. Tested with a fake distrobox (`linux/test-service.sh`), not yet installed on the Deck or the server. The cause of the Deck hang of 2026-12-22 is not known; this only recovers from it.
+- Mac: `log` rotates at 5 MB (`.old`); a refused virtual display wakes the screen (`IOPMAssertionDeclareUserActivity`) and is tried once more after 1.5 s.
+- CI: `.github/workflows/ci.yml`. A push to `unified` with a new pre-release `VERSION` publishes that testing release.
 
 ## 2026-12-11: Experimental page (worktree `wt-exp`, uncommitted; PC/Linux type-checked and tested, Swift not compiled, nothing run)
 - Owner rule: new ideas and tests ship as experimental switches, each off (at today's behaviour) by default. Every future idea gets a key in `config::EXPERIMENTS` (and `Exp.ranges` on the Mac if the Mac reads it), at a default that changes nothing.

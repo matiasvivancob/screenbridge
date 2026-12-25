@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.3.0-beta.10 (2026-12-25): updates that don't interrupt, machines that recover
+
+- An update waits while the machine is sharing ("installs when you stop sharing"). Before, a new release restarted the
+  app mid-session and sharing stayed off. Check for Updates still installs at once.
+- A new version is installed only if it starts on that machine. A dropped download is retried the next hour instead of
+  being given up on, and a dead connection no longer hangs the updater.
+- A settings file that is locked, cut short or holds one unknown value no longer resets all settings. The original is
+  kept as `*.bad`.
+- Linux: keyboard, mouse and screen sharing keep retrying if their port or `/dev/uinput` isn't ready at login. One slow
+  connection can't block the others.
+- Linux: `linux/service.sh install` makes the service restart itself when a start hangs.
+- PC: machines are found even if the discovery port was busy at start; a Linux screen comes back at once after a graphics
+  driver restart; the keyboard and mouse survive Windows refusing a hook.
+- Mac: wakes the screen and tries again when macOS refuses a virtual display; the log is kept under 5 MB.
+- Every change is compiled and tested for Mac, Windows and Linux on GitHub, and testing releases are published from there.
+
 ## 0.3.0-beta.9 (2026-12-13): fixes from the security and robustness audit
 
 - The PC's keyboard, mouse and clipboard go only to the Mac its screens are linked to, and follow that link when it

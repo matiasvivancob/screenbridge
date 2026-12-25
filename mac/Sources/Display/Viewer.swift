@@ -130,7 +130,7 @@ final class Viewer {
                              Unmanaged.passUnretained(kCFBooleanTrue).toOpaque())
         let key = unit[4] & 31 == 5
         if layer.status == .failed || layer.requiresFlushToResumeDecoding {
-            guard key else { return }  // one comes every 240 pictures
+            guard key else { return }  // share.py sends one at most every 1024 pictures
             layer.flush()
         }
         layer.enqueue(sample)

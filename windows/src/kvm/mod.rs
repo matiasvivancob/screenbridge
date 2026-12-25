@@ -180,17 +180,19 @@ fn path(name: &str) -> PathBuf {
 }
 
 fn write_atomic(name: &str, s: &str) -> std::io::Result<()> {
-    let tmp = path(&format!("{name}.tmp"));
-    std::fs::write(&tmp, s)?;
-    std::fs::rename(tmp, path(name))
+    config::write_atomic(&path(name), s)
 }
 
 impl KvmCfg {
     /// kvm.json; on first run, the layout and keys from KvmBridge's kvm.ini (left disabled, so the two never hook at once).
     pub fn load() -> KvmCfg {
-        if let Some(mut c) = std::fs::read_to_string(path("kvm.json")).ok().and_then(|s| serde_json::from_str::<KvmCfg>(s.trim_start_matches('\u{feff}')).ok()) {
-            c.migrate();
-            return c;
+        match config::read_settings::<KvmCfg>(&path("kvm.json")) {
+            config::Read::Good(mut c) => {
+                c.migrate();
+                return c;
+            }
+            config::Read::Unreadable => return KvmCfg::default(),
+            config::Read::Missing => {}
         }
         let mut c = KvmCfg::default();
         let mut st = KvmState::default();

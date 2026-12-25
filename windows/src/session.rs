@@ -25,7 +25,13 @@ pub fn discover(macs: Macs) {
     if std::env::var_os("SB_DISABLE_DISCOVERY").is_some() {
         return; // tests that must never find a real Mac
     }
-    let Ok(sock) = UdpSocket::bind(("0.0.0.0", config::DISCOVERY_PORT)) else { return };
+    // The port may still belong to a copy that is closing (a restart): keep trying, or no machine is ever found.
+    let sock = loop {
+        match UdpSocket::bind(("0.0.0.0", config::DISCOVERY_PORT)) {
+            Ok(s) => break s,
+            Err(_) => std::thread::sleep(Duration::from_secs(2)),
+        }
+    };
     let mut buf = [0u8; 2048];
     let mut saved = Instant::now() - Duration::from_secs(60);
     let mut machines = config::load_machines();

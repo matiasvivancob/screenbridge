@@ -2,6 +2,11 @@
 
 Ordered roughly by value. Tick or delete items as they finish and mirror the result in `STATUS.md`.
 
+## Reliability (2026-12-25, STATUS.md)
+- [ ] After every machine runs beta.10: `sh linux/service.sh install` on the Deck and the server (from the release source), then log out and in once.
+- [ ] See an update wait for a session to end, on the PC and the Mac.
+- [ ] Mac asleep: turn a display on from the PC and check it appears (log: `trying again`).
+
 ## Self-update (2026-12-10)
 - [ ] Build the Mac app once with `Updater.swift` and try Check for Updates against a test pre-release on the testing channel.
 - [ ] First release v0.3.0 from `unified`; watch each machine's update log.

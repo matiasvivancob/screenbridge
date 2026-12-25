@@ -9,16 +9,21 @@ permissions:
   contents: read
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   mac:
-    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [xcode-27, macos-latest] # macOS 27, as on the owner's Mac, and the one before
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
       - run: sw_vers && swift --version
       - run: sh mac/build.sh --dev
+      - run: mac/build/ScreenBridge.app/Contents/MacOS/ScreenBridge --check
 
   windows:
     runs-on: windows-latest
@@ -32,6 +37,10 @@ jobs:
         working-directory: windows
       - run: cargo build --release --locked
         working-directory: windows
+      - run: |
+          $p = Start-Process windows\target\release\screenbridge.exe --check -PassThru
+          if (-not $p.WaitForExit(30000)) { $p.Kill(); throw "--check hangs" }
+          if ($p.ExitCode) { throw "--check: exit $($p.ExitCode)" }
 
   linux:
     runs-on: ubuntu-latest
@@ -48,3 +57,25 @@ jobs:
         working-directory: linux
       - run: cargo build --release --locked
         working-directory: linux
+      - run: timeout 30 linux/target/release/screenbridge --check
+      - run: sh linux/test-service.sh
+
+  # A push to unified whose VERSION is a new pre-release (0.3.0-beta.10) becomes a testing release once every app
+  # compiles; machines on the testing channel then install it. Stable versions are never released from here.
+  prerelease:
+    needs: [mac, windows, linux]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/unified'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v7
+      - run: |
+          v=$(tr -d '[:space:]' < VERSION)
+          case $v in *-*) ;; *) echo "$v is a stable version: release it by hand"; exit 0 ;; esac
+          if gh release view "v$v" >/dev/null 2>&1; then echo "v$v is already out"; exit 0; fi
+          awk '/^## /{n++} n==1' CHANGELOG.md > /tmp/notes.md
+          gh release create "v$v" --prerelease --target "$GITHUB_SHA" --title "ScreenBridge $v" --notes-file /tmp/notes.md
