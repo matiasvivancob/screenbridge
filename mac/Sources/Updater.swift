@@ -66,7 +66,10 @@ final class Updater {
                         say("\(tag) failed to install; Check for Updates tries again")
                         break
                     }
-                    if waitIdle(tag) { continue }  // waited, maybe for days: look again for what is newest now
+                    if waitIdle(tag) {
+                        if channel == .off { say("Automatic updates are off"); break }  // turned off while it waited
+                        continue  // waited, maybe for days: look again for what is newest now
+                    }
                     try download(tag)  // a network failure here is tried again next hour
                     failedTag = tag
                     let built = try build(tag)

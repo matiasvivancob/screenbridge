@@ -118,7 +118,11 @@ fn once(testing: bool, manual: bool, sharing: &dyn Fn() -> bool, failed: &mut Op
         }
         if !wait_idle(sharing, manual, &tag, IDLE_POLL) {
             break tag;
-        } // waited, maybe for days: look again for what is newest now
+        }
+        if channel() == Channel::Off {
+            set("Automatic updates are off"); // turned off while it waited
+            return Ok(false);
+        } // else it waited, maybe for days: look again for what is newest now
     };
     download(&tag)?; // a network failure here is tried again next hour
     *failed = Some(tag.clone());

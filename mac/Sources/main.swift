@@ -193,7 +193,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc func pickChannel(_ sender: NSMenuItem) {
         guard let c = (sender.representedObject as? String).flatMap(Updater.Channel.init(rawValue:)) else { return }
         updater.channel = c
-        updater.check(manual: true)
+        if c != .off { updater.check(manual: true) }
     }
 
     /// Sockets are pinned when they are created, so the app restarts to apply the new interface; the PC reconnects by itself.

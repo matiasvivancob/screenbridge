@@ -395,7 +395,9 @@ unsafe fn show_menu(hwnd: HWND) {
                 let mut c = crate::config::Config::load();
                 c.update_channel = CHANNELS[id - ID_CHANNEL_BASE].0;
                 let _ = c.save();
-                crate::update::check_now();
+                if c.update_channel != crate::config::Channel::Off {
+                    crate::update::check_now();
+                }
             }
             ID_QUIT => {
                 shutdown();
