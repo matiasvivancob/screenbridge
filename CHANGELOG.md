@@ -3,6 +3,7 @@
 ## Unreleased — Pointer while controlling the Mac
 
 - The Mac checks that mouse acceleration stays off and waits for movement before confirming input. The PC adapts to changes in pointer speed. First strokes and drags still need testing on a real Mac.
+- The Mac's input helper gets real-time priority, so the pointer should stay smooth while the Mac is busy. Takes effect after restarting the Mac. Still needs testing in real use.
 
 ## Unreleased — Native displays while sharing
 
