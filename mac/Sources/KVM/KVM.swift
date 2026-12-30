@@ -22,9 +22,8 @@
 //              Li id edge f              where the iPad is (learned when Universal Control takes over)
 //              t <base64>                clipboard
 //              R       restart the PC app (Mac menu "Restart ScreenBridge (Mac and PC)")
-// Every `m` line read on a connection is counted (applied or not) and the count goes back with the cursor state v2
-// (Display/Cursor.swift, docs/PROTOCOL.md), so the PC knows which of its moves the reported position includes.
-// Input that follows an "e" before the main queue handles it is kept; pointer moves are dropped while an iPad trip
+// Every `m` line gets a number (applied or not). Cursor state v2 reports the last one that reached the pointer
+// (Display/Cursor.swift, docs/PROTOCOL.md). Input waits for the entry warp. Moves are dropped while an iPad trip
 // is still probing for the edge (the probe drives the pointer itself).
 // Fractions are of the bounding box of all Mac displays.
 
@@ -49,7 +48,6 @@ final class KVM {
     // Shared with the socket thread.
     private let lock = NSLock()
     private var _onMac = false
-    private var entering = false  // an "e" is queued for the main thread: keep the input that follows it
     private var probing = false   // iPad trip searching for the edge: drop PC pointer moves
     private var lastRx = Date.distantPast
     private var onMac: Bool {
@@ -57,6 +55,7 @@ final class KVM {
         set {
             lock.withLock { _onMac = newValue }
             Activity.setKvmActive(newValue)
+            NotificationCenter.default.post(name: Notification.Name("WindowsMouseControl"), object: newValue)
         }
     }
 
@@ -76,6 +75,9 @@ final class KVM {
     // Writes go through one queue so a big clipboard line never blocks the main thread.
     private let wq = DispatchQueue(label: "kvm.write", qos: .userInteractive)
     private var fd: Int32 = -1
+    // Finish the previous reader's current batch before resetting the move count for a new PC.
+    private let input = NSLock()
+    private var generation = 0
 
     var onPC: Bool { onMac }
 
@@ -131,15 +133,25 @@ final class KVM {
             setsockopt(c, SOL_SOCKET, SO_KEEPALIVE, &one, socklen_t(MemoryLayout<Int32>.size))
             var idle: Int32 = 10
             setsockopt(c, IPPROTO_TCP, TCP_KEEPALIVE, &idle, socklen_t(MemoryLayout<Int32>.size))
-            // a new connection replaces the old one; closing the old fd ends its reader
-            wq.sync { if fd >= 0 { shutdown(fd, SHUT_RDWR); close(fd) }; fd = c }
-            DispatchQueue.main.async { self.didConnect() }
+            // A new connection replaces the old one. Each reader closes its own fd after shutdown.
+            let connection = input.withLock { () -> Int in
+                wq.sync { if fd >= 0 { shutdown(fd, SHUT_RDWR) }; fd = c }
+                generation &+= 1
+                DispatchQueue.main.sync {
+                    self.end("PC replaced")
+                    self.pacer.reset(newConnection: true)
+                    self.didConnect()
+                }
+                return generation
+            }
             Thread.detachNewThread { [self] in
                 Thread.current.qualityOfService = .userInteractive
                 pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0)
-                read(c)
-                let gone = wq.sync { () -> Bool in if fd == c { close(fd); fd = -1; return true }; return false }
-                if gone { DispatchQueue.main.async { self.didDisconnect() } }
+                read(c, connection)
+                input.withLock {
+                    wq.sync { close(c); if fd == c { fd = -1 } }
+                    if generation == connection { DispatchQueue.main.async { self.didDisconnect() } }
+                }
             }
         }
     }
@@ -162,19 +174,25 @@ final class KVM {
 
     private let pacer = MovePacer()
 
-    private func read(_ c: Int32) {
+    private func read(_ c: Int32, _ connection: Int) {
         var moves: UInt32 = 0  // `m` lines read on this connection; the PC numbers the ones it writes the same way
-        pacer.mark(0)
         var line = [UInt8]()
         var buf = [UInt8](repeating: 0, count: 65536)
         while true {
             let n = recv(c, &buf, buf.count, 0)
             if n <= 0 { return }
+            input.lock()
+            defer { input.unlock() }
+            guard generation == connection else { return }
             lock.withLock { lastRx = Date() }
             line.append(contentsOf: buf[0..<n])
             // Moves are queued and handed out evenly by the pacer, so network clumping doesn't reach the pointer.
-            func flush() { pacer.drain() }
-            var mx = 0, my = 0
+            var mx = 0, my = 0, pending = false
+            func enqueue() {
+                guard pending else { return }
+                lock.withLock { pacer.add(_onMac ? mx : 0, _onMac ? my : 0, seq: moves) }
+                mx = 0; my = 0; pending = false
+            }
             var start = 0
             while let nl = line[start...].firstIndex(of: 10) {
                 let cmd = String(decoding: line[start..<nl], as: UTF8.self)
@@ -182,8 +200,8 @@ final class KVM {
                 guard let op = cmd.first else { continue }
                 switch op {
                 case "m", "b", "w", "k", "C", "r":
-                    if op == "m" { moves &+= 1 }
-                    guard lock.withLock({ (_onMac || entering) && !(op == "m" && probing) }) else { continue }
+                    if op == "m" { moves &+= 1; pending = true }
+                    guard lock.withLock({ _onMac && !(op == "m" && probing) }) else { continue }
                     if op == "m" {
                         let p = cmd.split(separator: " ")
                         if p.count == 3, let x = Int(p[1]), let y = Int(p[2]), (-10000...10000).contains(x), (-10000...10000).contains(y) {
@@ -191,20 +209,24 @@ final class KVM {
                             mx += x; my += y
                         }
                     } else {
-                        if mx != 0 || my != 0 { pacer.add(mx, my, seq: moves); mx = 0; my = 0 }
-                        flush()
+                        enqueue()
+                        pacer.drain()
                         HID.shared.send(cmd)  // the helper validates
                     }
                 case "h":
                     write("h")
                 default:
-                    if op == "e" { lock.withLock { entering = true } }
-                    if mx != 0 || my != 0 { pacer.add(mx, my, seq: moves); mx = 0; my = 0 }
-                    flush()
-                    DispatchQueue.main.async { self.handle(cmd) }
+                    enqueue()
+                    pacer.drain()
+                    if op == "e" || op == "E" || op == "l" || op == "P" {
+                        // Apply the warp and profile before letting subsequent input through.
+                        DispatchQueue.main.sync { self.handle(cmd) }
+                    } else {
+                        DispatchQueue.main.async { self.handle(cmd) }
+                    }
                 }
             }
-            if mx != 0 || my != 0 { pacer.add(mx, my, seq: moves) } else { pacer.mark(moves) }
+            enqueue()
             line.removeFirst(start)
             if line.count > 11_000_100 { return }  // clipboard lines are capped well below this
         }
@@ -262,21 +284,22 @@ final class KVM {
             // e f [display x y]: crossed at fraction f of the edge, or (computer-switch hotkey) landed on the PC's
             // viewer for that ScreenBridge display at fraction x, y of it.
             let p = arg.split(separator: " ").compactMap { Double($0) }
-            lock.withLock { entering = false }
             guard let f = p.first, (0...1).contains(f), !onMac else { return }
             onMac = true
             push = 0
             enteredAt = Date()
             HID.shared.send("r")
             if p.count == 4 { log("kvm: hotkey landing display \(Int(p[1])) -> \(String(describing: displayFor?(Int(p[1]))))") }
+            let entry: CGPoint
             if p.count == 4, let id = displayFor?(Int(p[1])) {
                 let b = CGDisplayBounds(id)
-                warp(to: CGPoint(x: b.minX + b.width * min(max(p[2], 0), 0.999), y: b.minY + b.height * min(max(p[3], 0), 0.999)))
+                entry = CGPoint(x: b.minX + b.width * min(max(p[2], 0), 0.999), y: b.minY + b.height * min(max(p[3], 0), 0.999))
             } else {
-                warp(to: Layout.edgePoint(link.edge, f))
+                entry = Layout.edgePoint(link.edge, f)
             }
+            updateDriven(entry: entry)
+            warp(to: entry)
             log("kvm: session start at \(f)")
-            updateDriven()
             onChange?()
         case "E":
             startTrip(Double(arg))
@@ -426,7 +449,10 @@ final class KVM {
     }
 
     /// The PC's moves drive the Mac pointer (not the iPad, no trip): the PC may predict it.
-    private func updateDriven() { PointerAck.setDriven(onMac && !trip && !ucRemote) }
+    private func updateDriven(entry: CGPoint? = nil) {
+        pacer.setDriven(onMac && !trip && !ucRemote, entry: entry)
+        CursorFeed.shared.driveChanged()
+    }
 
     /// Posted as a move (not CGWarp) so the next hardware deltas aren't suppressed.
     private func warp(to p: CGPoint) {
@@ -436,7 +462,8 @@ final class KVM {
     // MARK: returning to the PC
 
     private func installTap() {
-        let mask = CGEventMask(1 << CGEventType.mouseMoved.rawValue)
+        let types: [CGEventType] = [.mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged]
+        let mask = types.reduce(CGEventMask(0)) { $0 | (1 << $1.rawValue) }
         let me = Unmanaged.passUnretained(self).toOpaque()
         tap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .listenOnly, eventsOfInterest: mask,
                                 callback: { _, type, e, me in
@@ -444,7 +471,8 @@ final class KVM {
                                     if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
                                         if let t = k.tap { CGEvent.tapEnable(tap: t, enable: true) }
                                     } else {
-                                        k.moved(e)
+                                        PointerAck.observed(e)
+                                        if type == .mouseMoved { k.moved(e) }
                                     }
                                     return Unmanaged.passUnretained(e)
                                 }, userInfo: me)
@@ -499,18 +527,23 @@ final class MovePacer {
         q.async { self.bench.receive(dx, dy, time: now, bytes: bytes) }
     }
 
-    private func submit(_ dx: Int, _ dy: Int) {
+    private var seq: UInt32 = 0
+
+    private func submit(_ dx: Int, _ dy: Int, complete: Bool) {
+        PointerAck.posted(dx, dy, through: complete ? seq : nil)
+        guard dx != 0 || dy != 0 else { return }
         bench.submitted()
         HID.shared.send("m \(dx) \(dy)")
     }
 
     private var rx = 0.0, ry = 0.0, last = 0.0
     // Speed scale `kvm.gain` (default 1), cached; refreshed when this app changes its defaults.
-    private var gain = 1.0
+    private var gain = 1.0 { didSet { PointerAck.setGain(gain) } }
     private var gainObserver: NSObjectProtocol?
 
     init() {
         gain = Self.readGain()
+        PointerAck.setGain(gain)
         gainObserver = NotificationCenter.default.addObserver(forName: UserDefaults.didChangeNotification, object: nil, queue: nil) { [weak self] _ in
             let g = Self.readGain()
             self?.q.async { self?.gain = g }
@@ -519,29 +552,35 @@ final class MovePacer {
 
     private static func readGain() -> Double { UserDefaults.standard.object(forKey: "kvm.gain") as? Double ?? 1 }
 
-    // `m` lines whose motion is queued here or already submitted, for cursor state v2.
-    private var ack: UInt32 = 0
-    private func publish() { PointerAck.publish(moves: ack, pend: (Double(x) + rx, Double(y) + ry), gain: gain) }
-
-    /// Nothing to queue, but `seq` lines have been read (moves dropped while the Mac had the input count too).
-    func mark(_ seq: UInt32) {
-        q.async { [self] in ack = seq; publish() }
+    func setDriven(_ on: Bool, entry: CGPoint?) {
+        q.sync { PointerAck.setDriven(on, through: seq, entry: entry) }
     }
 
     func add(_ dx: Int, _ dy: Int, seq: UInt32) {
         let now = ProcessInfo.processInfo.systemUptime
         q.async { [self] in
-            defer { ack = seq; publish() }
+            let dt = now - last
+            // A slow source can repeatedly beat the last timer tick. Finish that line
+            // before starting another spread so acknowledgements keep advancing.
+            if dt >= 0.005 && (x != 0 || y != 0) {
+                submit(x, y, complete: true)
+                x = 0; y = 0; ticks = 0
+            }
+            self.seq = seq
+            if dx == 0 && dy == 0 {
+                if x == 0 && y == 0 { submit(0, 0, complete: true) }
+                return
+            }
             rx += Double(dx) * gain; ry += Double(dy) * gain
             let ix = Int(rx.rounded(.towardZero)), iy = Int(ry.rounded(.towardZero))
             rx -= Double(ix); ry -= Double(iy)
-            let dt = now - last; last = now
-            if dt < 0.005 {
+            last = now
+            if dt < 0.005 || (x + ix == 0 && y + iy == 0) {
                 // Fast source (500-1000 Hz): send at once, with anything still being spread.
                 let sx = x + ix, sy = y + iy
                 x = 0; y = 0; ticks = 0
                 if running { running = false; timer.suspend() }
-                if sx != 0 || sy != 0 { submit(sx, sy) }
+                submit(sx, sy, complete: true)
                 return
             }
             // Spread over the arrival gap (2 ms ticks, at most 8 ms): a 125 Hz mouse sends every 8 ms,
@@ -553,16 +592,19 @@ final class MovePacer {
     }
 
     /// Drops queued motion (session end), so nothing leaks into the next session.
-    func reset() {
-        q.async { [self] in x = 0; y = 0; rx = 0; ry = 0; ticks = 0; publish() }
+    func reset(newConnection: Bool = false) {
+        q.sync {
+            x = 0; y = 0; rx = 0; ry = 0; ticks = 0; last = 0
+            if newConnection { seq = 0 }
+            PointerAck.setDriven(false, through: seq, entry: nil)
+        }
     }
 
     /// Sends everything queued now (before a button or key, so order is kept).
     func drain() {
         q.sync {
-            if x != 0 || y != 0 { submit(x, y) }
+            if x != 0 || y != 0 { submit(x, y, complete: true) }
             x = 0; y = 0; ticks = 0
-            publish()
         }
     }
 
@@ -573,40 +615,145 @@ final class MovePacer {
         }
         let dx = x / ticks, dy = y / ticks
         ticks -= 1
-        if dx != 0 || dy != 0 { submit(dx, dy); x -= dx; y -= dy }
-        if ticks == 0 && (x != 0 || y != 0) { submit(x, y); x = 0; y = 0 }
-        publish()
+        if dx != 0 || dy != 0 {
+            x -= dx; y -= dy
+            submit(dx, dy, complete: ticks == 0)
+        }
     }
 }
 
-/// What cursor state v2 reports besides the position (docs/PROTOCOL.md): `m` lines read on the current KVM
-/// connection, motion they carried that the pacer hasn't handed to the pointer yet, points per PC count, and whether
-/// the PC drives the pointer now. Written by KVM/MovePacer, read by CursorFeed; any thread.
+/// The helper queues HID reports. Keep each step until the sampled pointer catches up.
+/// Only the last step of a paced move carries its line number.
 enum PointerAck {
+    private struct Step {
+        let dx: Int, dy: Int, at: UInt64
+        var through: UInt32?
+        var reports: Int // the helper splits each axis into chunks no larger than 127
+    }
+
     private static let lock = NSLock()
     private static var moves: UInt32 = 0
-    private static var pend = (0.0, 0.0)  // HID units
+    private static var steps: [Step] = []
+    private static var seen = 0
+    private static var partial = (0.0, 0.0)
+    private static var previous: CGPoint?
+    private static var beforeWarp: CGPoint?
+    private static var started: UInt64 = 0
+    private static let limit: UInt64 = 12_000_000 // three cursor samples, even if a tap or event is missing
     private static var gain = 1.0          // HID units per PC count (`kvm.gain`)
     private static var hidScale = 1.0      // points per HID unit: macOS's linear scaling when it applies the PC's speed
-    private static var drivenAt: UInt64 = 0  // uptime ns from which the pointer counts as driven; 0 = not driven
 
-    static func publish(moves m: UInt32, pend p: (Double, Double), gain g: Double) {
-        lock.withLock { moves = m; pend = p; gain = g }
-    }
-
+    static func setGain(_ g: Double) { lock.withLock { gain = g } }
     static func setScale(_ s: Double) { lock.withLock { hidScale = s.isFinite && s > 0 ? s : 1 } }
 
-    /// 30 ms after a session starts: the entry warp has landed by then.
-    static func setDriven(_ on: Bool) {
-        let at = on ? DispatchTime.now().uptimeNanoseconds + 30_000_000 : 0
-        lock.withLock { if !on || drivenAt == 0 { drivenAt = at } }
+    static func setDriven(_ on: Bool, through seq: UInt32, entry: CGPoint?) {
+        lock.withLock {
+            moves = seq
+            steps.removeAll(keepingCapacity: true)
+            seen = 0
+            partial = (0, 0)
+            started = on ? DispatchTime.now().uptimeNanoseconds : 0
+            beforeWarp = entry == nil ? nil : CGEvent(source: nil)?.location
+            previous = entry ?? CGEvent(source: nil)?.location
+        }
     }
 
-    /// Pending motion in points, points per PC count, driven.
-    static func snapshot() -> (moves: UInt32, pend: (Double, Double), gain: Double, driven: Bool) {
-        let now = DispatchTime.now().uptimeNanoseconds
-        return lock.withLock {
-            (moves, (pend.0 * hidScale, pend.1 * hidScale), gain * hidScale, drivenAt != 0 && now >= drivenAt)
+    static func posted(_ dx: Int, _ dy: Int, through seq: UInt32?) {
+        lock.withLock {
+            guard started != 0 else { if let seq { moves = seq }; return }
+            let now = DispatchTime.now().uptimeNanoseconds
+            // Even with no viewer sampling the pointer, keep the queue bounded.
+            if let first = steps.first, now >= first.at + limit {
+                retire(steps.prefix { now >= $0.at + limit }.count)
+                previous = CGEvent(source: nil)?.location
+            }
+            let reports = (max(abs(dx), abs(dy)) + 126) / 127
+            if reports > 0 {
+                steps.append(Step(dx: dx, dy: dy, at: now, through: seq, reports: reports))
+            } else if let seq {
+                // Dropped, cancelled or rounded to zero. Do not overtake earlier motion.
+                if steps.isEmpty { moves = seq; partial = (0, 0) }
+                else { steps[steps.count - 1].through = seq }
+            }
+        }
+    }
+
+    static func observed(_ e: CGEvent) {
+        lock.withLock {
+            guard seen < steps.count else { return }
+            // Only trust a timestamp in this step's lifetime. If the clocks disagree,
+            // the sampled displacement below can still match the step.
+            guard e.timestamp >= steps[seen].at, e.timestamp <= DispatchTime.now().uptimeNanoseconds else { return }
+            let dx = e.getDoubleValueField(.mouseEventDeltaX), dy = e.getDoubleValueField(.mouseEventDeltaY)
+            guard dx * Double(steps[seen].dx) + dy * Double(steps[seen].dy) > 0 else { return }
+            steps[seen].reports -= 1
+            if steps[seen].reports == 0 { seen += 1 }
+        }
+    }
+
+    private static func retire(_ count: Int) {
+        for step in steps.prefix(count) {
+            if let seq = step.through {
+                moves = seq
+                partial = (0, 0)
+            } else {
+                // The PC still replays this whole line. Subtract the part already visible.
+                partial.0 -= Double(step.dx) * hidScale
+                partial.1 -= Double(step.dy) * hidScale
+            }
+        }
+        steps.removeFirst(count)
+        seen = max(0, seen - count)
+    }
+
+    /// Sample and decide which steps it includes under the same lock. A tap can be late,
+    /// coalesced, or disabled. Never use its coordinates in place of the sampled pointer.
+    static func snapshot() -> (location: CGPoint, moves: UInt32, pend: (Double, Double), gain: Double, driven: Bool)? {
+        lock.withLock {
+            guard let p = CGEvent(source: nil)?.location else { return nil }
+            let now = DispatchTime.now().uptimeNanoseconds
+            let waiting = p == beforeWarp && p != previous && now < started + limit
+            if !waiting { beforeWarp = nil }
+            guard started != 0, !waiting else { return (p, moves, (0, 0), gain * hidScale, false) }
+            let dx = Double(p.x - (previous ?? p).x), dy = Double(p.y - (previous ?? p).y)
+            var landed = 0
+            if dx != 0 || dy != 0 {
+                landed = seen
+                var x = 0.0, y = 0.0
+                for (i, step) in steps.enumerated() {
+                    x += Double(step.dx) * hidScale
+                    y += Double(step.dy) * hidScale
+                    let matchX = abs(x - dx) < 0.5, matchY = abs(y - dy) < 0.5
+                    if matchX && matchY {
+                        landed = i + 1
+                        break
+                    }
+                    // An edge may cut one axis short. Without a tap, use the first match
+                    // on the moving axis, but keep looking for a full match.
+                    if landed == 0 && ((matchX && dx != 0 && y * dy >= 0 && abs(y) > abs(dy)) ||
+                                       (matchY && dy != 0 && x * dx >= 0 && abs(x) > abs(dx))) {
+                        landed = i + 1
+                    }
+                }
+            }
+            // At an edge the pointer may never move. Expire each step separately so a
+            // continuous stream of newer reports can't keep an older one stuck.
+            while landed < steps.count && now >= steps[landed].at + limit { landed += 1 }
+            if landed > 0 {
+                // When still within one line we know the visible part exactly, even if
+                // another utility changed the gain or the pointer hit an edge.
+                let withinLine = !steps.prefix(landed).contains { $0.through != nil }
+                let visible = (partial.0 - dx, partial.1 - dy)
+                retire(landed)
+                if withinLine { partial = visible }
+            }
+            var pend = partial
+            if landed == 0 && !steps.isEmpty {
+                pend.0 -= dx; pend.1 -= dy
+            } else {
+                previous = p
+            }
+            return (p, moves, pend, gain * hidScale, true)
         }
     }
 }

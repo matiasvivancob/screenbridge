@@ -899,6 +899,9 @@ mod tests {
         assert_eq!(p.len(), 2);
         assert_eq!(std::fs::read(&p[0]).unwrap(), b"abc");
         assert!(p[1].ends_with("b.txt"));
+        // Same test: every call empties the same temporary folder.
+        assert!(unpack_files(b"NOTKVM\n").is_none());
+        assert!(unpack_files(b"KVMFILES\n999999999\n").is_none());
     }
 
     #[test]
@@ -909,13 +912,6 @@ mod tests {
         assert!(l.line.starts_with("c "), "unexpected c line: {}", l.line);
         let parts: Vec<&str> = l.line.split_whitespace().collect();
         assert_eq!(parts.len(), 6);
-    }
-
-    #[test]
-    fn kvmfiles_unpack_bounds_and_roundtrip() {
-        assert!(unpack_files(b"NOTKVM\n").is_none());
-        assert!(unpack_files(b"KVMFILES\n999999999\n").is_none());
-
     }
 
     #[test]

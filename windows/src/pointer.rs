@@ -1,6 +1,6 @@
 //! Local predicted pointer (docs/PROTOCOL.md "Cursor state v2"). While this PC drives the Mac, the viewers draw the
 //! pointer where the Mac will put it: the Mac's last reported position, plus what it had queued, plus every move this
-//! PC sent after the last one the Mac had read. Each report says how many `m` lines the Mac had read, so the
+//! PC sent after the last one the Mac has applied. Each report says how many `m` lines it includes, so the
 //! prediction converges on the Mac's own position with no drift.
 //! std only, so the logic tests run without Windows: `rustc --edition 2024 --test src/pointer.rs && ./pointer`.
 
@@ -19,9 +19,8 @@ const SNAP: f64 = 24.0;
 const TAU: f64 = 0.010;
 /// Without a report for this long the prediction stops (the viewers stop drawing anyway after 1 s).
 const STALE: Duration = Duration::from_millis(600);
-/// Speed buckets (largest axis of one `m` line, PC counts): the learned gain correction is kept per bucket, in case
-/// the Mac's pointer curve isn't linear.
-const BUCKETS: [i32; 3] = [2, 6, 15];
+/// Older Macs sometimes count a move one or two reports before the pointer moves.
+const EARLY: Duration = Duration::from_millis(12);
 
 /// u32 sequence compare across wrap-around.
 pub fn newer(a: u32, b: u32) -> bool {
@@ -95,9 +94,9 @@ pub struct StateV2 {
     pub x: i16,
     pub y: i16,
     pub shape: u16,
-    /// `m` lines the Mac had read on its KVM connection when it sampled the position.
+    /// `m` lines included in the position (older Macs count on read).
     pub moves: u32,
-    /// Motion read but not yet given to the pointer, Mac points.
+    /// Adjustment for a partly applied move (older Macs send the pacer backlog), Mac points.
     pub pend: (f64, f64),
     /// The Mac's estimate of points per PC count.
     pub gain: f64,
@@ -182,9 +181,18 @@ impl MoveLog {
     }
 }
 
-fn bucket(dx: i32, dy: i32) -> usize {
-    let m = dx.abs().max(dy.abs());
-    BUCKETS.iter().position(|&b| m <= b).unwrap_or(BUCKETS.len())
+impl Move {
+    fn speed(&self) -> f64 {
+        (self.dx as f64).hypot(self.dy as f64)
+    }
+}
+
+/// One running average per rounded move length. Speeds above 63 counts share the last slot.
+#[derive(Clone, Copy, Debug, Default)]
+struct Sample {
+    speed: f64,
+    correction: f64,
+    weight: f64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -206,8 +214,11 @@ pub struct Stats {
 #[derive(Debug)]
 pub struct Predictor {
     auth: Option<Auth>,
-    /// Learned correction of the Mac's gain, per speed bucket.
-    pub corr: [f64; BUCKETS.len() + 1],
+    early: Option<Auth>,
+    curve: [Sample; 64],
+    accelerated: bool,
+    /// Gain correction at 2, 6, 15 and 30 counts, for bench.csv.
+    pub corr: [f64; 4],
     offset: (f64, f64),
     offset_at: Option<Instant>,
     /// All Mac displays (the `g` line), Mac points.
@@ -217,7 +228,10 @@ pub struct Predictor {
 
 impl Default for Predictor {
     fn default() -> Self {
-        Predictor { auth: None, corr: [1.0; BUCKETS.len() + 1], offset: (0.0, 0.0), offset_at: None, rects: Vec::new(), stats: Stats::default() }
+        Predictor {
+            auth: None, early: None, curve: [Sample::default(); 64], accelerated: false, corr: [1.0; 4],
+            offset: (0.0, 0.0), offset_at: None, rects: Vec::new(), stats: Stats::default(),
+        }
     }
 }
 
@@ -226,7 +240,10 @@ impl Predictor {
     pub fn observe(&mut self, s: &StateV2, log: &MoveLog, now: Instant) {
         if !s.driven {
             self.auth = None;
+            self.early = None;
             self.offset_at = None;
+            self.accelerated = false;
+            self.corr = [1.0; 4];
             return;
         }
         if log.after(s.moves).is_none() {
@@ -236,7 +253,27 @@ impl Predictor {
         if prev.is_some_and(|a| newer(a.s.moves, s.moves)) {
             return; // reordered: an older report
         }
+        if prev.is_none_or(|a| a.s.gain != s.gain) {
+            self.curve.fill(Sample::default());
+            self.accelerated = false;
+            self.corr = [1.0; 4];
+            self.early = None;
+        }
+        // A beta.10 Mac may have read the line but its HID report hasn't landed. Keep replaying
+        // the move until the position catches up. Don't wait at a screen edge or on zero moves.
+        if let Some(a) = prev
+            && newer(s.moves, a.s.moves)
+            && s.global() == a.s.global() && s.pend == (0.0, 0.0) && s.pend == a.s.pend
+            && self.rects.iter().any(|r| r.inside_by(s.global(), 2.0))
+            && log.after(a.s.moves).and_then(|mut ms| ms.next()).is_some_and(|m| m.dx != 0 || m.dy != 0)
+        {
+            let first = self.early.get_or_insert(Auth { conn: log.conn, s: *s, at: now });
+            if now.saturating_duration_since(first.at) < EARLY {
+                return;
+            }
+        }
         let before = self.predict(log, now);
+        self.early = None;
         if let Some(a) = prev
             && newer(s.moves, a.s.moves)
         {
@@ -247,9 +284,10 @@ impl Predictor {
                 }
             }
             self.learn(&a.s, s, span());
+            self.corr = [2.0, 6.0, 15.0, 30.0].map(|v| self.correction(v));
         }
         self.auth = Some(Auth { conn: log.conn, s: *s, at: now });
-        let Some(after) = self.raw(log) else { return };
+        let Some(after) = self.raw(log, s) else { return };
         match before {
             Some(b) if (b.0 - after.0).hypot(b.1 - after.1) < SNAP => {
                 self.offset = (b.0 - after.0, b.1 - after.1);
@@ -267,38 +305,78 @@ impl Predictor {
         }
     }
 
-    /// Compares what the Mac's pointer did between two reports with what the gain predicted, away from edges.
+    /// Fit a line near this speed. Nearby observations matter most, and large moves are less
+    /// affected by rounding. A little extra variance keeps a pair of almost equal speeds from
+    /// giving a huge slope. Extrapolate by at most two counts beyond what we've seen.
+    fn correction(&self, speed: f64) -> f64 {
+        if !self.accelerated {
+            return 1.0;
+        }
+        let (mut n, mut x, mut y, mut xx, mut xy) = (0.0, 0.0, 0.0, 0.0, 0.0);
+        let (mut lo, mut hi) = (f64::MAX, 0.0_f64);
+        for a in self.curve.iter().filter(|a| a.weight > 0.0) {
+            let d = a.speed - speed;
+            let w = a.weight * (a.speed / (4.0 + d * d)).powi(2);
+            n += w;
+            x += w * a.speed;
+            y += w * a.correction;
+            xx += w * a.speed * a.speed;
+            xy += w * a.speed * a.correction;
+            lo = lo.min(a.speed);
+            hi = hi.max(a.speed);
+        }
+        let slope = (xy - x * y / n) / (xx - x * x / n + n * 0.15);
+        (y / n + slope * (speed.clamp(lo - 2.0, hi + 2.0) - x / n)).clamp(0.5, 2.0)
+    }
+
+    /// Compare travel along the direction of the moves between reports, away from edges.
     fn learn<'a>(&mut self, a: &StateV2, b: &StateV2, moves: impl Iterator<Item = &'a Move>) {
-        let (p0, p1) = (add(a.global(), a.pend), add(b.global(), b.pend));
-        if !self.rects.iter().any(|r| r.inside_by(p0, 2.0)) || !self.rects.iter().any(|r| r.inside_by(p1, 2.0)) {
+        let (start, end) = (a.global(), b.global());
+        let (p0, p1) = (add(start, a.pend), add(end, b.pend));
+        // Subtracting a partly applied move can put a pinned pointer back inside the display.
+        if a.gain != b.gain || !self.rects.iter().any(|r| [start, end, p0, p1].iter().all(|&p| r.inside_by(p, 2.0))) {
             return;
         }
-        let mut pred = (0.0, 0.0);
-        let mut counts = [0usize; BUCKETS.len() + 1];
+        let (mut dx, mut dy, mut travel) = (0.0, 0.0, 0.0);
         for m in moves {
-            let k = b.gain * self.corr[bucket(m.dx, m.dy)];
-            pred = add(pred, (m.dx as f64 * k, m.dy as f64 * k));
-            counts[bucket(m.dx, m.dy)] += 1;
+            dx += m.dx as f64;
+            dy += m.dy as f64;
+            travel += m.speed();
         }
-        let len2 = pred.0 * pred.0 + pred.1 * pred.1;
-        if len2 < 64.0 {
-            return; // too little motion to tell
+        let len = dx.hypot(dy);
+        if len == 0.0 || len < 0.9 * travel {
+            return; // reversed direction
         }
-        let r = ((p1.0 - p0.0) * pred.0 + (p1.1 - p0.1) * pred.1) / len2;
-        if !(0.3..3.0).contains(&r) {
-            return; // the Mac's own mouse, a warp, or clamping we didn't see
+        let (x, y) = (p1.0 - p0.0, p1.1 - p0.1);
+        let speed = travel / b.moves.wrapping_sub(a.moves) as f64;
+        let ratio = (x * dx + y * dy) / (len * len * b.gain);
+        // Allow one HID count even when the viewer has several pixels per Mac point.
+        let rounding = std::f64::consts::SQRT_2 / a.geom.scale.min(b.geom.scale).min(1.0);
+        if !(0.3..3.0).contains(&ratio) || (x * dy - y * dx).abs() > len * (rounding + 1.0) {
+            return; // warp, another mouse or clamping
         }
-        let i = (0..counts.len()).max_by_key(|&i| counts[i]).unwrap_or(0);
-        self.corr[i] = (self.corr[i] * r.powf(0.1)).clamp(0.5, 2.0);
+        // Trust the advertised linear gain if the difference can be explained by rounding.
+        // Keep the old curve in case another app switches acceleration on again.
+        if (x - dx * b.gain).hypot(y - dy * b.gain) <= rounding
+            && (!self.accelerated || (self.correction(speed) - ratio).abs() * len * b.gain > rounding)
+        {
+            self.accelerated = false;
+            return;
+        }
+        self.accelerated = true;
+        let i = (speed.round() as usize).min(self.curve.len() - 1);
+        let a = &mut self.curve[i];
+        a.weight = (a.weight + 1.0).min(12.0); // keep adapting even at a familiar speed
+        a.speed += (speed - a.speed) / a.weight;
+        a.correction += (ratio - a.correction) / a.weight;
     }
 
     /// The Mac's position plus everything sent after it, each move clamped like macOS does. No blending.
-    fn raw(&self, log: &MoveLog) -> Option<(f64, f64)> {
-        let a = self.auth.filter(|a| a.conn == log.conn)?;
-        let start = a.s.global();
-        let mut p = clamp(start, add(start, a.s.pend), &self.rects);
-        for m in log.after(a.s.moves)? {
-            let k = a.s.gain * self.corr[bucket(m.dx, m.dy)];
+    fn raw(&self, log: &MoveLog, s: &StateV2) -> Option<(f64, f64)> {
+        let start = s.global();
+        let mut p = clamp(start, add(start, s.pend), &self.rects);
+        for m in log.after(s.moves)? {
+            let k = s.gain * self.correction(m.speed());
             p = clamp(p, add(p, (m.dx as f64 * k, m.dy as f64 * k)), &self.rects);
         }
         Some(p)
@@ -306,11 +384,14 @@ impl Predictor {
 
     /// Where the pointer is now, in Mac global points; None when not predicting.
     pub fn predict(&self, log: &MoveLog, now: Instant) -> Option<(f64, f64)> {
-        let a = self.auth?;
+        let a = self.auth.filter(|a| a.conn == log.conn)?;
         if now.saturating_duration_since(a.at) > STALE {
             return None;
         }
-        let p = self.raw(log)?;
+        if let Some(e) = self.early && now.saturating_duration_since(e.at) >= EARLY {
+            return self.raw(log, &e.s);
+        }
+        let p = self.raw(log, &a.s)?;
         let Some(t) = self.offset_at else { return Some(p) };
         let f = (-now.saturating_duration_since(t).as_secs_f64() / TAU).exp();
         Some(clamp(p, add(p, (self.offset.0 * f, self.offset.1 * f)), &self.rects))
@@ -487,6 +568,22 @@ mod tests {
     }
 
     #[test]
+    fn partial_motion_cannot_hide_an_edge_from_gain_learning() {
+        let t = Instant::now();
+        let edge = StateV2 { pend: (11.0, -15.0), ..state(0.0, 115.0, 0) };
+        let inside = state(3.0, 110.0, 0);
+        // Both corrected positions look interior, with half the advertised travel.
+        for (a, b, dx, dy) in [(edge, inside, -8, 10), (inside, edge, 8, -10)] {
+            let mut log = MoveLog::default();
+            let mut p = Predictor { rects: vec![G], ..Predictor::default() };
+            p.observe(&a, &log, t);
+            log.push(dx, dy, t);
+            p.observe(&StateV2 { moves: 1, ..b }, &log, t);
+            assert_eq!(p.corr, [1.0; 4]);
+        }
+    }
+
+    #[test]
     fn learns_a_wrong_gain() {
         let t = Instant::now();
         let mut log = MoveLog::default();
@@ -505,8 +602,54 @@ mod tests {
             }
             p.observe(&state(x, 400.0, ack), &log, t);
         }
-        assert!((p.corr[1] - 1.25).abs() < 0.05, "{:?}", p.corr);
-        assert_eq!(p.corr[0], 1.0);
+        assert!((p.correction(4.0) - 1.25).abs() < 0.05, "{:?}", p.corr);
+    }
+
+    #[test]
+    fn interpolates_by_length_and_trusts_linear_again() {
+        let t = Instant::now();
+        let mut log = MoveLog::default();
+        let mut p = Predictor { rects: vec![G], ..Predictor::default() };
+        p.observe(&state(100.0, 100.0, 0), &log, t);
+        log.push(3, 4, t); // 5 counts at 1.5 points/count
+        p.observe(&state(104.5, 106.0, 1), &log, t);
+        assert!((p.correction(5.0) - 0.75).abs() < 0.01);
+        log.push(15, 0, t); // 15 counts at 2.5 points/count
+        p.observe(&state(142.0, 106.0, 2), &log, t);
+        assert!((p.correction(10.0) - 1.0).abs() < 0.03);
+        log.push(0, -15, t); // acceleration switched off
+        p.observe(&state(142.0, 76.0, 3), &log, t);
+        assert_eq!(p.corr, [1.0; 4]);
+    }
+
+    #[test]
+    fn part_of_a_move_is_never_replayed_twice() {
+        let t = Instant::now();
+        let mut log = MoveLog::default();
+        let mut p = Predictor { rects: vec![G], ..Predictor::default() };
+        p.observe(&state(100.0, 100.0, 0), &log, t);
+        log.push(20, 0, t);
+        let partial = StateV2 { pend: (-10.0, 0.0), ..state(110.0, 100.0, 0) };
+        p.observe(&partial, &log, t);
+        assert_eq!(p.predict(&log, t), Some((140.0, 100.0)));
+        p.observe(&state(140.0, 100.0, 1), &log, t);
+        assert_eq!(p.stats.jumps, [0.0, 0.0]);
+        assert_eq!(p.corr, [1.0; 4]);
+    }
+
+    #[test]
+    fn early_count_waits_for_motion_but_times_out_even_without_reports() {
+        let t = Instant::now();
+        let mut log = MoveLog::default();
+        let mut p = Predictor { rects: vec![G], ..Predictor::default() };
+        p.observe(&state(100.0, 100.0, 0), &log, t);
+        log.push(20, 0, t);
+        p.observe(&state(100.0, 100.0, 1), &log, t);
+        assert_eq!(p.predict(&log, t), Some((140.0, 100.0)));
+        assert_eq!(p.predict(&log, t + EARLY), Some((100.0, 100.0)));
+        p.observe(&state(140.0, 100.0, 1), &log, t + EARLY);
+        assert_eq!(p.predict(&log, t + EARLY), Some((140.0, 100.0)));
+        assert_eq!(p.corr, [1.0; 4]);
     }
 
     #[test]

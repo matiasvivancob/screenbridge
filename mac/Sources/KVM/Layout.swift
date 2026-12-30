@@ -59,13 +59,6 @@ enum Layout {
             let p = item.split(separator: ",").compactMap { Int($0) }
             if p.count == 3, p[0] >= 0 { want[CGDirectDisplayID(p[0])] = CGPoint(x: p[1], y: p[2]) }
         }
-        let main = CGMainDisplayID()
-        guard let o = want[main] else { return }
-        var cfg: CGDisplayConfigRef?
-        guard CGBeginDisplayConfiguration(&cfg) == .success else { return }
-        for (id, _) in displays() where id != main {
-            if let w = want[id] { CGConfigureDisplayOrigin(cfg, id, Int32(w.x - o.x), Int32(w.y - o.y)) }
-        }
-        CGCompleteDisplayConfiguration(cfg, .permanently)
+        NativeDisplays.arrange(want)
     }
 }

@@ -408,6 +408,7 @@ enum EngineBusy {
 }
 
 final class Screen: NSObject, SCStreamOutput, SCStreamDelegate {
+    static let vendor: UInt32 = 0x5342
     let index: Int, w: Int, h: Int
     let display: CGVirtualDisplay
     let link: Link
@@ -421,6 +422,12 @@ final class Screen: NSObject, SCStreamOutput, SCStreamDelegate {
     private let stateLock = NSLock()
     private var stopped = false // guarded by stateLock: stop() cancels any startup still in flight
     private var cursorOverlay = false // guarded by stateLock
+    private var visibleSince = nowUs() // guarded by stateLock, .max while minimized
+    private var presented = false // T reply for a frame shown since the viewer opened or came back
+    private var nativeUntil = Date.distantPast // viewer repeats its request every 2 s, even on a static desktop
+    var showingOnPC: Bool {
+        stateLock.withLock { !stopped && stream != nil && presented && nativeUntil > Date() }
+    }
     private var encodeFailures = 0
     private var encoderReady = false
     // Only touched on q (or in init, before capture starts):
@@ -501,7 +508,7 @@ final class Screen: NSObject, SCStreamOutput, SCStreamDelegate {
         d.maxPixelsHigh = UInt32(h * 2)
         d.sizeInMillimeters = CGSize(width: Double(w) / 110 * 25.4, height: Double(h) / 110 * 25.4)
         // Sonoma+ needs a nonzero vendor and distinct serials; fixed values let macOS remember the arrangement.
-        d.vendorID = 0x5342
+        d.vendorID = Self.vendor
         if let key {
             // FNV-1a of the monitor's stable key: the same PC monitor always gets the same serial, whatever slot it is in.
             var h: UInt32 = 2166136261
@@ -647,7 +654,14 @@ final class Screen: NSObject, SCStreamOutput, SCStreamDelegate {
             return requestKey()
         }
         if m.first == "T" { return probeReply(m) }
-        if m.first == "E" { return Exp.receive(m) } // experimental settings from the PC; displays notice in tick()
+        if m.first == "E" {
+            stateLock.withLock {
+                guard !stopped else { return } // a late datagram must not outlive Exp.clear()
+                Exp.receive(m)
+                if m == "Edisplay.native_off=1" { nativeUntil = Date().addingTimeInterval(6) }
+            }
+            return
+        }
         if m.first == "A" {
             if let id = UInt32(m.dropFirst()) { lossLock.withLock { if let t = ltrTokens.removeValue(forKey: id) { ltrAcked.append(t) } } }
             return
@@ -690,6 +704,10 @@ final class Screen: NSObject, SCStreamOutput, SCStreamDelegate {
             case "V":
                 guard m == "V0" || m == "V1", self.hidden != (m == "V0") else { return }
                 self.hidden = m == "V0"
+                self.stateLock.withLock {
+                    self.visibleSince = self.hidden ? .max : nowUs()
+                    self.presented = false
+                }
                 Activity.setDisplayVisible(index: self.index, visible: !self.hidden)
                 self.applyFrameInterval()
                 if !self.hidden { self.requestKey() } // the screen may have changed while hidden
@@ -741,6 +759,7 @@ final class Screen: NSObject, SCStreamOutput, SCStreamDelegate {
         guard f.count >= 6, UInt32(f[0]) != nil, let tc = UInt64(f[1]), let te = UInt64(f[2]),
               let rx = UInt64(f[3]), let dec = UInt64(f[4]), let pres = UInt64(f[5]),
               tc <= te, te <= now, now - te < 10_000_000, rx <= dec, dec <= pres else { return }
+        stateLock.withLock { if tc >= visibleSince { presented = true } }
         // Round trip minus the PC's own time: both network legs, plus send/receive wake-ups on each side.
         let back = max(0, Double(Int64(now - te) - Int64(pres)))
         let e2e = Double(te - tc) + back / 2 + Double(pres)
@@ -1005,6 +1024,7 @@ final class Screen: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
+        stateLock.withLock { visibleSince = .max; presented = false }
         DispatchQueue.main.async { self.onError?("Capture stopped: \(error.localizedDescription)") }
     }
 

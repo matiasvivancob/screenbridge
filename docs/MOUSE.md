@@ -22,7 +22,7 @@ motion arrives after a one-second interval; there is no idle heartbeat summary.
 
 CSV times are Mac monotonic seconds. Each row records a received valid motion line
 and the first subsequent nonzero pacer submission to the HID client. Several lines
-can share a submission. This is not completion of that line's three-tick motion:
+can share a submission. This is not completion of that line's paced motion:
 queued earlier motion may contribute to the same submission. Zero or mutually
 cancelling deltas can wait for a later nonzero submission. Turning logging off
 discards pending rows. These limitations mean this CSV is only a preliminary
@@ -66,8 +66,8 @@ arrival gap (2 ms ticks, 1–4 ticks) instead of a fixed 6 ms, removing a 2 ms s
 Each crossing sends the cached profile after `e` (also after `E`), with current
 raw/gain settings. Mac saves `kvm.pcMouse`, logs validated profile fields compactly
 when changed, and applies it immediately and at launch. No profile keeps old behavior.
-The mapping disables Mac acceleration and applies the Windows speed in `kvm.gain`,
-undoing PC gain. Non-raw mode already includes Windows scaling. Precision uses an
+The mapping disables Mac acceleration and applies Windows speed in `kvm.gain` or
+in the virtual device's linear scale if supported, undoing PC gain. Non-raw mode already includes Windows scaling. Precision uses an
 average curve slope over 0–40 counts, assumes 96 DPI, and cannot reproduce dynamic
 Windows acceleration exactly. Physical counts-to-points still needs hardware validation.
 
@@ -78,3 +78,29 @@ physical LL mouse hooks with the next successful motion write, not an exact pack
 identity (especially in raw mode). Gaps cover motion writes within each interval.
 Remove `bench.txt` to stop. Existing viewer rows and Mac probe remain available.
 No clipboard contents are recorded. No new crate features or dependencies.
+
+## Predicted pointer while driving the Mac
+
+The PC draws new moves immediately. The Mac checks its virtual mouse (`16C0:27DA`)
+at entry and every 50 ms during control. On hardware without linear scaling it
+expects `HIDMouseAcceleration = -65536` (−1 in 16.16 fixed point). It reads back
+the setting and retries through the alternate acceleration key if needed. Look
+for `pointer: virtual HID restored` or `write did not stick` in the Mac log, at
+most once per five seconds. A writer such as LinearMouse can still change the
+setting between checks. No other app is stopped or reconfigured.
+
+The Mac checks movement and drag events against the sampled cursor position.
+One PC line can take several steps. The count waits for the last step and the
+report subtracts the part already visible, so replaying the whole line works
+on older viewers too. A step with no movement or event expires after 12 ms.
+Update both ends together for the best results at edges. A beta.10 PC can
+mistake motion blocked at an edge for a slower mouse.
+See [cursor state v2](PROTOCOL.md#local-predicted-pointer-cursor-state-v2).
+
+With `bench.txt`, compare the first seconds of several crossings with the rest
+of each stroke. The `cursor,` rows show `acked`, `lag` (ms until the report),
+`jump` (prediction error in Mac points), each timing or distance as p50/p95/max,
+then `corr0..3` (gain correction at lengths 2, 6, 15 and 30 counts per move).
+Values near 1 mean the advertised speed fits. Check slow drags, fast reversals
+and pushing into a corner. The new timing and acceleration checks have not
+yet been tested on a real Mac.
