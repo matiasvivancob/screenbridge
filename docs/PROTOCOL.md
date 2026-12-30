@@ -131,6 +131,13 @@ once per change. Old Macs ignore `E`. Each message is under 64 bytes.
 | `cap.inactive` | 0–120 fps | 30 | next tick |
 | `net.fec` | 0–1000 chunks per parity | 20 | at the next `X` |
 | `enc.llrc` | 0/1 | none (the viewer's `L`) | at the next `L` (encoder restart) |
+| `display.native_off` | 0/1 | 0 | after a visible viewer presents a frame (`T`) |
+
+Only an explicit `Edisplay.native_off=1` from the PC can turn the Mac's own displays off. The Mac ignores local
+overrides for this key. `Edisplay.native_off=` or `0` restores them. At least one active, unmirrored ScreenBridge
+display must have a viewer that sent `T` since opening or resuming (`V1`). Minimizing it (`V0`) clears that proof.
+The Mac checks once a second and on display removal. Both the viewer's repeated request and the link's TCP
+`ping` expire after 6 s, so a static desktop needs no extra frames.
 
 The page also holds "Local predicted pointer", which is PC-only and stays in `kvm.json` `local_cursor` (on by default).
 
@@ -285,25 +292,31 @@ in step; a new connection starts both at 0.
 | Bytes | Field |
 |---|---|
 | 0 | kind `0x05` |
-| 1 | flags: bit0 visible, bit1 on *this* display (as `0x02`), bit2 **driven**: the PC's moves drive the Mac pointer now (KVM session, not on the iPad / Universal Control, no iPad trip; set 30 ms after `e` so the entry warp has landed) |
+| 1 | flags: bit0 visible, bit1 on *this* display (as `0x02`), bit2 **driven**: the PC drives the Mac pointer (KVM session, no iPad trip or Universal Control). Wait for the entry warp to move the pointer, at most 12 ms |
 | 2–9 | seq, x, y, shape: as `0x02` |
-| 10–13 | moves, u32: `m` lines the Mac had read when it sampled the position. Their motion is in x,y or in pending |
-| 14–17 | pending x, y, i16 each, 1/16 Mac point: motion read but not yet given to the pointer (`MovePacer` backlog) |
+| 10–13 | moves, u32: last `m` line accounted for in the sampled position. Through beta.10 the Mac counted on read |
+| 14–17 | pending x, y, i16 each, 1/16 Mac point: add to x,y (in points) before replaying later moves. Subtracts the visible part of an unfinished line. Older Macs add their pacer backlog instead |
 | 18–19 | gain, u16: the Mac's estimate of Mac points per PC count, ×1024 (`kvm.gain` × macOS's linear scaling) |
 | 20–23 | this display's origin, i16 x, y: Mac global points (as in `g`) |
 | 24–27 | this display's size, u16 w, h: Mac points |
 | 28–29 | scale, u16: stream pixels per point ×256 |
 
-The Mac reads the position first, then the counter and pending motion, so a move submitted in between shows up late,
-never twice. While driven it also sends a heartbeat every 250 ms to displays the pointer is not on, so every viewer
-knows its place and the pointer.
+The Mac tracks each step sent to the helper. It samples the pointer and its count together every 4 ms while driven.
+Move and drag events help identify which steps landed. The sampled displacement can also match several steps at
+once if events were merged or missed. When sliding along an edge without events, the moving axis can identify
+the step if the other axis fell short. Only the last step completes a line. Cancelled and zero moves follow any
+earlier steps. Each step expires after 12 ms so a pinned pointer or missing event cannot block the queue. A very
+late move can still cause a correction. While driven, all displays get a heartbeat every 250 ms.
 
 **PC.** predicted = clamp(report + pending + gain × correction × each move numbered after `moves`), in Mac global
 points, applying the moves one at a time and keeping the point on the Mac's displays (the `g` rects) like macOS does.
 Each viewer draws the sprite if the prediction lies on its display, so the pointer changes viewer as soon as it
 crosses. A report about moves the PC hasn't sent (another connection) or older than the PC's last report is ignored.
-A correction under 24 points is blended in over ~10 ms; larger ones (the Mac's own mouse, a warp) jump. The gain
-correction is learned per speed bucket from successive reports away from screen edges (0.5–2×). Not driven, no
+A correction under 24 points is blended in over ~10 ms. Larger ones (the Mac's own mouse, a warp) jump. The PC
+uses the reported gain until travel differs by more than rounding can explain. Then it fits a local line through
+nearby move lengths (0.5–2× correction). Both samples, before and after adding pending motion, must be at least
+two points inside the same display. A beta.10 count that advances without
+movement or pending motion gets up to 12 ms to catch up away from edges. Not driven, no
 report for 600 ms, or KVM not on the Mac: no prediction, the viewer draws the Mac's position as before. An old Mac
 ignores bit2 and keeps sending `0x02`: nothing changes.
 

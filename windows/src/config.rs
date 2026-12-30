@@ -236,7 +236,7 @@ pub struct Experiment {
 
 const ON_OFF: &[(i64, &str)] = &[(0, "Off"), (1, "On")];
 
-pub const EXPERIMENTS: [Experiment; 9] = [
+pub const EXPERIMENTS: [Experiment; 10] = [
     Experiment { key: "enc.ltr", title: "Long-term reference recovery", help: "After a lost packet the Mac sends a small repair picture instead of a whole new one. Turns on Apple's low-latency encoder (a bit slower). Changing it restarts the Mac's encoder.", default: Some(0), min: 0, max: 1, choices: ON_OFF, unit: "" },
     Experiment { key: "enc.sendq", title: "Encoder send queue", help: "The Mac's encoder hands each picture to a separate sender and goes straight on to the next one. Changing it restarts the Mac's encoder.", default: Some(1), min: 0, max: 1, choices: ON_OFF, unit: "" },
     Experiment { key: "enc.color", title: "Matched colour tags", help: "The Mac captures in the colours this PC expects, so its encoder has nothing to convert. Changing it restarts the Mac's capture colours and encoder.", default: Some(1), min: 0, max: 1, choices: ON_OFF, unit: "" },
@@ -246,6 +246,7 @@ pub const EXPERIMENTS: [Experiment; 9] = [
     Experiment { key: "cap.inactive", title: "Side-screen frame rate", help: "Frame rate of a display the pointer has left (0 = never slow down).", default: Some(30), min: 0, max: 120, choices: &[], unit: " fps" },
     Experiment { key: "net.fec", title: "FEC parity", help: "One repair packet per this many video packets, so a single lost packet is rebuilt here (0 = none; lower = more repair data).", default: Some(20), min: 0, max: 1000, choices: &[], unit: " packets" },
     Experiment { key: "enc.llrc", title: "Low-latency rate control", help: "Forces Apple's low-latency rate control on or off, whatever the Displays page says. Changing it restarts the Mac's encoder.", default: None, min: 0, max: 1, choices: ON_OFF, unit: "" },
+    Experiment { key: "display.native_off", title: "Turn off the Mac's own displays", help: "While this PC shows a Mac desktop, keep only ScreenBridge displays on. The Mac's displays come back when you stop sharing or minimize all viewers.", default: Some(0), min: 0, max: 1, choices: ON_OFF, unit: "" },
 ];
 
 impl Experiment {

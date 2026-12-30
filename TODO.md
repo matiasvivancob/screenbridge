@@ -2,6 +2,14 @@
 
 Ordered roughly by value. Tick or delete items as they finish and mirror the result in `STATUS.md`.
 
+## Predicted pointer (2026-12-30)
+- [ ] On a Mac, compare first strokes, fast turns, drags and edges against beta.10 with `bench.txt`. Check `cursor,` jumps and `HIDMouseAcceleration` during control with LinearMouse running. Check both mixed-version pairings and iPad return. See [MOUSE.md](docs/MOUSE.md).
+
+## Native displays while sharing (2026-12-30)
+- [ ] On a test Mac, set `defaults write com.matiasvivancob.screenbridge display.native_off.test -int 15` before enabling the PC switch. Verify only ScreenBridge displays remain, the PC still shows a working desktop, and all Mac displays return at 15 s and stay on for that run. The limit starts at the first attempt and defaults to 0 (none).
+- [ ] Check a second monitor, last viewer minimized/removed, switch off, Stop, lost link, quit, restart, update and forced exit. Confirm recovery without relaunch. Remove the test pref afterwards with `defaults delete com.matiasvivancob.screenbridge display.native_off.test`.
+- [ ] Linux hardware check — GNOME laptop panel returns after the virtual screen disappears. KDE keeps the panel on if the virtual monitor fails to start.
+
 ## Reliability (2026-12-25, STATUS.md)
 - [ ] After every machine runs beta.10: `sh linux/service.sh install` on the Deck and the server (from the release source), then log out and in once.
 - [ ] See an update wait for a session to end, on the PC and the Mac.

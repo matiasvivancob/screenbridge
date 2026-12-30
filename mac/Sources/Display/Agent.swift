@@ -225,7 +225,10 @@ final class Session {
     var pcID = ""
     var welcomed = false
     var awaitingApproval = false
-    var screens: [Int: Screen] = [:]
+    var screens: [Int: Screen] = [:] {
+        // Restore before stop() can release the last usable virtual display, including on error or replacement.
+        didSet { if welcomed { NativeDisplays.watch(Array(screens.values)) } }
+    }
     private var retrying = Set<Int>() // displays macOS refused once; asked for again shortly
     var layout: [LayoutDisplay] = []
     var lastPing = Date()
@@ -309,6 +312,7 @@ final class Session {
             }
             changed()
         case "ping" where welcomed:
+            NativeDisplays.ping()
             send(["type": "pong"]) // lets the PC detect a Mac that vanished without closing the connection
         case "stop":
             end(reason: "\(pcName) disconnected", tellPC: false)
@@ -409,10 +413,11 @@ final class Session {
     func end(reason: String, tellPC: Bool) {
         guard !ended else { return }
         ended = true
+        let old = screens
+        screens = [:]
         if tellPC { send(["type": "bye"]) } // tells the PC not to reconnect on its own
         watchdog?.invalidate()
-        for s in screens.values { s.stop() }
-        screens = [:] // releasing the Screens removes the virtual displays
+        for s in old.values { s.stop() }
         writeLock.withLock { closed = true; shutdown(fd, SHUT_RDWR); close(fd) }
         agent.ended(self, reason: reason)
     }

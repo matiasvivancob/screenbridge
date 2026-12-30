@@ -49,11 +49,21 @@ def screens():
         return "gnome", sorted({m[0] for l in logical for m in l[5]})
 
 
+def has_virtual(desk, names):
+    """An enabled virtual screen outside the set we are about to turn off."""
+    active = screens()[1]
+    if desk == "kde":
+        return any(n.endswith(".ScreenBridge") and n not in names for n in active)
+    return any(n.startswith("Meta-") for n in active)
+
+
 def turn(desk, names, on):
     """Turns these screens on or off. Off only while another screen (the virtual monitor) stays on."""
     if not names:
         return
     if desk == "kde":
+        if not on and not has_virtual(desk, names):
+            raise RuntimeError("no virtual screen would stay on")
         kscreen(*(f"output.{n}.{'enable' if on else 'disable'}" for n in names))
         return
     serial, monitors, logical, _ = mutter("GetCurrentState")
@@ -61,16 +71,16 @@ def turn(desk, names, on):
         names = [c[0] for l in logical for c in l[5] if not c[0].startswith("Meta-")]
     mode = {m[0][0]: next((x for x in m[1] if x[6].get("is-current")), None) or next((x for x in m[1] if x[6].get("is-preferred")), m[1][0]) for m in monitors}
     keep = logical if on else [l for l in logical if not {c[0] for c in l[5]} & set(names)]
-    if not keep:
-        raise RuntimeError("no other screen would stay on")
     out = [(l[0], l[1], l[2], l[3], l[4], [(c[0], mode[c[0]][0], {}) for c in l[5]]) for l in keep]
-    if on:  # back to the right of the others
+    if on:  # The virtual screen may already be gone. Start at (0, 0) if nothing is left.
         x = max((l[0] + round(mode[l[5][0][0]][1] / l[2]) for l in keep), default=0)
         for n in names:
             if n in mode and n not in {c[0] for l in keep for c in l[5]}:
                 scale = mode[n][4]
                 out.append((x, 0, scale, 0, False, [(n, mode[n][0], {})]))
                 x += round(mode[n][1] / scale)
+    if not out:
+        raise RuntimeError("no screen would be on")
     left, top = min(l[0] for l in out), min(l[1] for l in out)
     out = [(l[0] - left, l[1] - top, l[2], l[3], l[4] or (i == 0 and not any(o[4] for o in out)), l[5]) for i, l in enumerate(out)]
     mutter("ApplyMonitorsConfig", GLib.Variant("(uua(iiduba(ssa{sv}))a{sv})", (serial, 1, out, {})))  # 1: until the next change, not saved
@@ -218,7 +228,7 @@ def portal():
                 return False
             desk, names = before
             if len(sys.argv) > 6 and sys.argv[6] == "1":
-                if desk == "gnome" and not any(n.startswith("Meta-") for n in screens()[1]):
+                if not has_virtual(desk, names):
                     tries[0] -= 1
                     if tries[0]:
                         return True

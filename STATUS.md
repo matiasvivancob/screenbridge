@@ -1,6 +1,18 @@
 # STATUS.md
 
-Last updated: 2026-12-25. Update this whenever state changes.
+Last updated: 2026-12-30. Update this whenever state changes.
+
+## 2026-12-30 — Predicted pointer (local, untested on hardware)
+- Cursor state v2 keeps its format. The Mac tracks submitted motion through the sampled position, including drags, and checks the virtual mouse's acceleration on entry and every 50 ms during control. The PC fits a speed curve only when needed. See [MOUSE.md](docs/MOUSE.md).
+- Measured on beta.10 in a real session: prediction error p50 2-10 points, p95 up to 54, max 180. The virtual mouse's `HIDMouseAcceleration` was 62731 (LinearMouse's 0.9572 for this device), not -65536, and the running app did not repair it in 25 s, though beta.10's `Pointer.swift` started alone did within 5 s. A written -65536 held for 3 s with LinearMouse running. The app now opens a new HID connection at each entry and every 5 s; that the old one had gone stale is a guess.
+- Simulated (125 Hz, seeds 7 and 99), error p95 with a curved or switching Mac: 6-15 points before, 0.5-1.7 now.
+- Stutter while the Mac is busy: `screenbridge-hid` ran at priority 20 although it asked for user-interactive (macOS limits daemons without `ProcessType`), below ordinary apps. It now gives all its threads real-time priority and is `Interactive`. A stand-in test on the Mac (16 busy threads, 1000 wake-ups): delay p99 22 ms, max 174 ms at that limit; p99 0.13 ms, max 56 ms with real-time priority. The helper compiles; it has not run. The app's own threads stay at 46, level with busy Chrome pages (47).
+- No real Mac run of these changes. Verify the first seconds of each crossing, late or missing events and competing acceleration settings.
+
+## 2026-12-30 — Native displays while sharing (local, untested on hardware)
+- Experimental → Turn off the Mac's own displays (`display.native_off`, default off). `NativeDisplays.swift` checks for a visible viewer, polls for monitor changes and restores on loss of either heartbeat, even if the main thread stalls. A stuck WindowServer can still block display changes.
+- Uses private `CGSConfigureDisplayEnabled` with `kCGConfigureForAppOnly` for crash recovery. Missing symbol leaves screens on. PC layout changes are temporary while screens are off. Restoration retries every 30 s after three attempts and by UUID at launch. The private call, the picture after switching, and physical recovery including after a kill need a real Mac.
+- Linux `share.py` can restore GNOME's last panel after the virtual screen disappears. KDE checks that an enabled `.ScreenBridge` monitor will remain. The Python in `share.rs::own_screens` reproduced both failures on the old code and passed on the new code with simulated displays.
 
 ## 2026-12-25: audit, reliability and automation (0.3.0-beta.10; compiled and tested by CI, not run on the real machines)
 - Updates (`update.rs`, `Updater.swift`): held while sharing (`wait_idle`, polled every 30 s, before the build and before the swap); download (with `cargo fetch`) split from build, only a failed build marks the tag as failed; the new binary must pass `--check` before it is swapped in. No automatic rollback for a version that starts and then misbehaves: the old one is still `*.old` / `previous.app`.

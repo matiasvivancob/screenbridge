@@ -10,12 +10,16 @@ enum Exp {
     static let ranges: [String: ClosedRange<Int>] = [
         "enc.ltr": 0...1, "enc.sendq": 0...1, "enc.color": 0...1, "enc.refine": 0...4, "enc.refine.yield": 0...1,
         "cap.away": 0...60_000, "cap.inactive": 0...120, "net.fec": 0...1000, "enc.llrc": 0...1,
+        "display.native_off": 0...1,
     ]
     private static let lock = NSLock()
     private static var overrides: [String: Int] = [:] // guarded by lock
     private static var gen = 0 // guarded by lock: +1 per change, so each display notices (Screen.tick)
 
     static var generation: Int { lock.withLock { gen } }
+
+    // Only an explicit request from the linked PC may turn displays off.
+    static var nativeOff: Bool { override("display.native_off") == 1 }
 
     /// A whole back-channel message starting with "E".
     static func receive(_ m: String) {

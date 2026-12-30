@@ -15,8 +15,10 @@
 #include <pqrs/karabiner/driverkit/virtual_hid_device_driver.hpp>
 #include <pqrs/karabiner/driverkit/virtual_hid_device_service.hpp>
 #include <Security/Security.h>
+#include <mach/mach.h>
+#include <mach/mach_time.h>
+#include <mach/thread_policy.h>
 #include <poll.h>
-#include <pthread/qos.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -161,12 +163,31 @@ static uid_t console_uid() {
   return stat("/dev/console", &st) == 0 ? st.st_uid : 0;
 }
 
+// Real-time priority for every thread here, the Karabiner client's included: each mouse move passes through them.
+// macOS holds a daemon's threads at low priority (20) whatever QoS they ask for, so a busy Mac made the pointer
+// stutter. The threads sleep between moves; macOS demotes a real-time thread that runs too long.
+static void raise_priority() {
+  mach_timebase_info_data_t tb;
+  mach_timebase_info(&tb);
+  auto ticks = [&](double ms) { return (uint32_t)(ms * 1e6 * tb.denom / tb.numer); };
+  thread_time_constraint_policy_data_t policy{0, ticks(0.5), ticks(2), 1};
+  thread_act_array_t threads = nullptr;
+  mach_msg_type_number_t n = 0;
+  kern_return_t r = task_threads(mach_task_self(), &threads, &n);
+  for (mach_msg_type_number_t i = 0; r == KERN_SUCCESS && i < n; i++)
+    r = thread_policy_set(threads[i], THREAD_TIME_CONSTRAINT_POLICY, (thread_policy_t)&policy, THREAD_TIME_CONSTRAINT_POLICY_COUNT);
+  if (r != KERN_SUCCESS) std::cerr << "can't raise the priority: " << mach_error_string(r) << "\n";
+  for (mach_msg_type_number_t i = 0; i < n; i++) mach_port_deallocate(mach_task_self(), threads[i]);
+  if (threads) vm_deallocate(mach_task_self(), (vm_address_t)threads, n * sizeof(*threads));
+}
+
 int main() {
   setvbuf(stderr, nullptr, _IOLBF, 0);
   pqrs::dispatcher::extra::initialize_shared_dispatcher();
   c = std::make_unique<client>();
   c->connected.connect([] {
     std::cerr << "connected to vhidd\n";
+    raise_priority();  // again on each connection: the client may have new threads
     // Apple vendor/product (as Karabiner-Elements uses): Universal Control ignores
     // keyboards with the default pqrs 0x16c0:0x27db ids.
     pqrs::karabiner::driverkit::virtual_hid_device_service::virtual_hid_keyboard_parameters p(
@@ -192,7 +213,7 @@ int main() {
   chmod(sock_path, 0666);
 
   SecRequirementRef req = peer_requirement();
-  pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+  raise_priority();
   int cfd = -1;
   std::string line;
   static char buf[16384];

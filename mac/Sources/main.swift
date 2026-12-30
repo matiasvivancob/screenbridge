@@ -14,6 +14,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var status = "Waiting for a PC"
 
     func applicationDidFinishLaunching(_ note: Notification) {
+        NativeDisplays.start()
         setIcon(active: false)
         let menu = NSMenu()
         menu.delegate = self
@@ -40,6 +41,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         updater.onInstalled = { Self.relaunch() }
         updater.sharing = { [weak self] in self.map { $0.agent.linkInfo != nil || $0.host.active } ?? false }
         updater.start()
+    }
+
+    func applicationWillTerminate(_ note: Notification) {
+        NativeDisplays.watch([]) // quit, restart from either machine, or update
     }
 
     func setIcon(active: Bool) {

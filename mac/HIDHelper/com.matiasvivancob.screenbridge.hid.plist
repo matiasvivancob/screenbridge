@@ -8,6 +8,7 @@
   <array><string>com.matiasvivancob.screenbridge</string></array>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
+  <key>ProcessType</key><string>Interactive</string>
   <key>StandardErrorPath</key><string>/var/log/screenbridge-hid.log</string>
 </dict>
 </plist>

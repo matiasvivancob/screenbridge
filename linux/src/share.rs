@@ -128,12 +128,65 @@ fn viewer_screen() {
     }
 }
 
+#[test]
+fn own_screens() {
+    // Load just the functions: no desktop, GStreamer or portal required.
+    let test = r#"
+import ast, json, sys
+tree = ast.parse(sys.argv[1])
+tree.body = [n for n in tree.body if isinstance(n, ast.FunctionDef)]
+exec(compile(tree, 'share.py', 'exec'))
+
+class GLib:
+    Variant = lambda signature, args: args
+
+def mutter(method, args=None):
+    if method == 'GetCurrentState':
+        mode = ('native', 1920, 1080, 60, 1.0, [], {'is-preferred': True})
+        return 1, [(('eDP-1',), [mode])], [], {}
+    calls.append(args[2])
+
+calls = []
+turn('gnome', ['eDP-1'], True)
+assert calls.pop() == [(0, 0, 1.0, 0, True, [('eDP-1', 'native', {})])]
+
+outputs = [{'name': 'eDP-1', 'enabled': True}, {'name': 'Virtual.ScreenBridge', 'enabled': False}]
+def kscreen(*args):
+    if args == ('-j',):
+        return json.dumps({'outputs': outputs})
+    calls.append(args)
+
+for desk in ['gnome', 'kde']:
+    try:
+        turn(desk, ['eDP-1'], False)
+    except RuntimeError:
+        continue
+    raise AssertionError(desk + ' would turn off the last display')
+assert not calls
+outputs[1]['enabled'] = True
+turn('kde', ['eDP-1'], False)
+assert calls == [('output.eDP-1.disable',)]
+"#;
+    assert!(Command::new("python3").args(["-c", test, include_str!("share.py")]).status().unwrap().success());
+}
+
 /// Turns this machine's screens back on if a share turned them off (share.py keeps the list in blanked.json).
 fn restore() {
     let token = crate::config::dir().join("share-token");
-    if crate::config::dir().join("blanked.json").exists() {
-        let r = Command::new("python3").args(["-c", include_str!("share.py"), "restore"]).arg(token).stdin(Stdio::null()).status();
+    let blanked = crate::config::dir().join("blanked.json");
+    // Mutter can reject a layout while the virtual monitor is disappearing. Read the new layout on each try.
+    for attempt in 0..3 {
+        if attempt > 0 {
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        if showing() || !blanked.exists() {
+            return;
+        }
+        let r = Command::new("python3").args(["-c", include_str!("share.py"), "restore"]).arg(&token).stdin(Stdio::null()).status();
         println!("share: own screens restore: {r:?}");
+        if r.is_ok_and(|s| s.success()) {
+            return;
+        }
     }
 }
 

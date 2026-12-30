@@ -34,6 +34,7 @@ final class CursorFeed: @unchecked Sendable {
         let shape: UInt16
         // v2 only (zero for v1 viewers, so they see no extra packets):
         var moves: UInt32 = 0, pendX: Int16 = 0, pendY: Int16 = 0
+        var gain: UInt16 = 0
         var driven = false
     }
 
@@ -97,6 +98,15 @@ final class CursorFeed: @unchecked Sendable {
         }
     }
 
+    /// Don't wait for the next 50 ms idle sample when the PC takes control.
+    func driveChanged() {
+        q.async {
+            guard self.timer != nil else { return }
+            self.movedAt = DispatchTime.now().uptimeNanoseconds
+            self.tick()
+        }
+    }
+
     private func updateTimer() {
         let running = entries.values.contains { $0.enabled && $0.screen != nil }
         if !running {
@@ -114,15 +124,14 @@ final class CursorFeed: @unchecked Sendable {
     }
 
     private func tick() {
-        guard let location = CGEvent(source: nil)?.location else { return }
+        guard let ack = PointerAck.snapshot() else { return }
+        let location = ack.location
         // macOS hides the pointer while typing; on the PC that just looks like it vanished, so it always shows.
         let visible = true
         shapeLock.lock()
         let shape = shapeID
         shapeLock.unlock()
         let now = DispatchTime.now().uptimeNanoseconds
-        // Read after the position: a move submitted in between then shows up late, never twice.
-        let ack = v2.isEmpty ? nil : Optional(PointerAck.snapshot())
         var moved = false
         for entry in entries.values where entry.enabled {
             guard let screen = entry.screen else { entry.enabled = false; continue }
@@ -131,10 +140,11 @@ final class CursorFeed: @unchecked Sendable {
             var state = State(x: coordinate((location.x - bounds.origin.x) * scale), y: coordinate((location.y - bounds.origin.y) * scale),
                               visible: visible, onDisplay: bounds.contains(location), shape: shape)
             let isV2 = v2.contains(ObjectIdentifier(screen))
-            if isV2, let ack {
+            if isV2 {
                 state.moves = ack.moves
                 state.pendX = coordinate(CGFloat(ack.pend.0 * 16))
                 state.pendY = coordinate(CGFloat(ack.pend.1 * 16))
+                state.gain = UInt16(min(max(ack.gain * 1024, 1), 65535).rounded())
                 state.driven = ack.driven
             }
             if state != entry.last { moved = true }
@@ -157,7 +167,7 @@ final class CursorFeed: @unchecked Sendable {
                 put(state.moves)
                 put(state.pendX)
                 put(state.pendY)
-                put(UInt16(min(max((ack?.gain ?? 1) * 1024, 1), 65535).rounded()))  // points per PC count x1024
+                put(state.gain)  // points per PC count x1024
                 put(coordinate(bounds.origin.x))
                 put(coordinate(bounds.origin.y))
                 put(UInt16(min(max(bounds.width, 1), 65535)))
@@ -170,7 +180,7 @@ final class CursorFeed: @unchecked Sendable {
             if entry.leavePackets > 0 { entry.leavePackets -= 1 }
         }
         if moved { movedAt = now }
-        let wantFast = now - movedAt < 1_000_000_000
+        let wantFast = ack.driven || now - movedAt < 1_000_000_000
         if wantFast != fast, let t = timer {
             fast = wantFast
             t.schedule(deadline: .now(), repeating: .milliseconds(fast ? 4 : 50), leeway: .milliseconds(fast ? 1 : 10))

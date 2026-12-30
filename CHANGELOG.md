@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.0-beta.11 (2026-12-30): steadier pointer on the Mac, and turning off its own displays
+
+- The Mac checks that mouse acceleration stays off and waits for movement before confirming input. The PC adapts to changes in pointer speed. First strokes and drags still need testing on a real Mac.
+- The Mac's input helper gets real-time priority, so the pointer should stay smooth while the Mac is busy. Takes effect after restarting the Mac. Still needs testing in real use.
+- Experimental → Turn off the Mac's own displays keeps only ScreenBridge displays on while the PC shows a Mac desktop. Off by default. Recovery after a disconnect or crash still needs testing on a real Mac.
+- Linux can bring back a lone GNOME laptop panel after sharing ends. KDE checks the virtual monitor is on before switching off other displays. Tested with simulated displays.
+
 ## 0.3.0-beta.10 (2026-12-25): updates that don't interrupt, machines that recover
 
 - An update waits while the machine is sharing ("installs when you stop sharing"). Before, a new release restarted the

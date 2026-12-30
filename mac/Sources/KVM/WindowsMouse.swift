@@ -34,7 +34,8 @@ func pointerProfile(fromWindows p: WindowsMouse) -> (profile: Pointer.Profile, g
     return (Pointer.Profile(linear: true, accel: 1, speed: 0.5), gain)
 }
 
-func applyWindowsMouse(_ json: String) {
+// Main queue. If the HID device has just appeared we're already inside Pointer.applyAll.
+func applyWindowsMouse(_ json: String, notify: Bool = true) {
     guard json.utf8.count <= 8192, let data = json.data(using: .utf8),
           let p = try? JSONDecoder().decode(WindowsMouse.self, from: data),
           let mapped = pointerProfile(fromWindows: p),
@@ -42,14 +43,11 @@ func applyWindowsMouse(_ json: String) {
     let prefs = UserDefaults.standard
     if prefs.string(forKey: "kvm.pcMouse") != json { log("kvm: PC mouse \(safeJSON)") }
     prefs.set(json, forKey: "kvm.pcMouse")
-    DispatchQueue.main.async {  // Pointer reads profiles on main
-        // Linear virtual pointer: macOS scales by `accel` (no rounding in MovePacer); otherwise MovePacer scales.
-        let linear = Pointer.virtualSupportsLinear != false
-        var profile = mapped.profile
-        if linear { profile.accel = min(mapped.gain, 40) }
-        prefs.set(linear ? 1.0 : mapped.gain, forKey: "kvm.gain")
-        PointerAck.setScale(linear ? profile.accel ?? 1 : 1)
-        Pointer.profiles[0x16C0_27DA] = profile
-        NotificationCenter.default.post(name: Notification.Name("WindowsMouseProfile"), object: nil)
-    }
+    // Use the pacer until the device confirms it can scale the motion itself.
+    let linear = Pointer.virtualSupportsLinear == true
+    var profile = mapped.profile
+    if linear { profile.accel = min(mapped.gain, 40) }
+    prefs.set(linear ? 1.0 : mapped.gain, forKey: "kvm.gain")
+    Pointer.profiles[0x16C0_27DA] = profile
+    if notify { NotificationCenter.default.post(name: Notification.Name("WindowsMouseProfile"), object: nil) }
 }
